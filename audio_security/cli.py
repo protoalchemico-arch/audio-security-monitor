@@ -44,10 +44,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Port for the web dashboard (default: 8080).",
     )
     web_group.add_argument(
+        "--api-token",
+        default=None,
+        help="API access token required for all dashboard/API/WebSocket requests (or set AUDIO_SECURITY_TOKEN; auto-generated if omitted).",
+    )
+    web_group.add_argument(
+        "--enable-lan-https",
+        action="store_true",
+        help="Explicitly bind the companion HTTPS listener on 0.0.0.0 for LAN mobile /phone streaming (disabled by default; loopback-only unless set).",
+    )
+    web_group.add_argument(
         "--https-port",
         type=int,
         default=8443,
-        help="Companion LAN HTTPS port for mobile /phone mic streaming (0 disables, default: 8443).",
+        help="Companion LAN HTTPS port when --enable-lan-https is enabled (default: 8443).",
     )
     web_group.add_argument(
         "--certs-dir",
@@ -332,10 +342,12 @@ def _run_web(
     config: MonitorConfig,
     host: str,
     port: int,
+    enable_lan_https: bool = False,
     https_port: int = 8443,
     certs_dir: Path = Path("certs"),
     settings_file: Optional[Path] = Path("settings.json"),
     load_saved: bool = True,
+    api_token: Optional[str] = None,
 ) -> int:
     import asyncio
 
@@ -359,7 +371,7 @@ def _run_web(
     key_path: Optional[Path] = None
     lan_ips: list[str] = []
 
-    if https_port > 0:
+    if enable_lan_https and https_port > 0:
         try:
             cert_path, key_path, lan_ips = ensure_local_tls_cert(certs_dir)
             active_https_port = https_port
@@ -372,14 +384,18 @@ def _run_web(
         https_port=active_https_port,
         http_port=port,
         settings_path=settings_file,
+        api_token=api_token,
     )
     # Apply hydrated security & notifier configs onto the created monitor
     app.state.monitor.security = sec_cfg
     app.state.monitor.notifier = AlertNotifier(not_cfg)
-    print(f"Audio Security Dashboard -> http://{host}:{port}")
+
+    token = app.state.api_token
+    print(f"Audio Security Dashboard -> http://{host}:{port}/?token={token}")
+    print(f"API Access Token         -> {token}")
     if active_https_port is not None and cert_path is not None and key_path is not None:
         primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
-        print(f"Phone Mic Node (HTTPS)   -> https://{primary_ip}:{active_https_port}/phone")
+        print(f"Phone Mic Node (HTTPS)   -> https://{primary_ip}:{active_https_port}/phone?token={token}")
 
         async def _serve_dual() -> None:
             http_cfg = uvicorn.Config(app, host=host, port=port, log_level="info")
@@ -430,10 +446,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config,
         host=args.host,
         port=args.port,
+        enable_lan_https=args.enable_lan_https,
         https_port=args.https_port,
         certs_dir=args.certs_dir,
         settings_file=args.settings_file,
         load_saved=not args.no_load_settings,
+        api_token=args.api_token,
     )
 
 

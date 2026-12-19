@@ -36,12 +36,22 @@ def _make_test_app(tmp_path: Path):
         player_fn=silent_player,
     )
     monitor = AudioSecurityMonitor(config=cfg, siren=siren)
-    return create_app(config=cfg, monitor=monitor, autostart=False, telemetry_hz=20.0)
+    return create_app(
+        config=cfg,
+        monitor=monitor,
+        autostart=False,
+        telemetry_hz=20.0,
+        api_token="test-secret-token-1234567890",
+    )
+
+
+def _auth_client(app) -> TestClient:
+    return TestClient(app, headers={"Authorization": f"Bearer {app.state.api_token}"})
 
 
 def test_dashboard_and_static_assets(tmp_path: Path):
     app = _make_test_app(tmp_path)
-    with TestClient(app) as client:
+    with _auth_client(app) as client:
         resp = client.get("/")
         assert resp.status_code == 200
         assert "Audio Security Monitor" in resp.text
@@ -52,7 +62,7 @@ def test_dashboard_and_static_assets(tmp_path: Path):
 
 def test_zone_and_siren_rest_endpoints(tmp_path: Path):
     app = _make_test_app(tmp_path)
-    with TestClient(app) as client:
+    with _auth_client(app) as client:
         status = client.get("/api/status").json()
         assert len(status["zones"]) == 2
         assert status["siren"]["enabled"] is True
@@ -108,7 +118,7 @@ def test_recordings_list_play_download_delete_and_security(tmp_path: Path):
     _write_dummy_wav(tmp_path / clip_name, samplerate=16000, seconds=0.5)
 
     app = _make_test_app(tmp_path)
-    with TestClient(app) as client:
+    with _auth_client(app) as client:
         data = client.get("/api/recordings").json()
         assert len(data["recordings"]) == 1
         rec = data["recordings"][0]
@@ -140,7 +150,7 @@ def test_recordings_list_play_download_delete_and_security(tmp_path: Path):
 
 def test_websocket_init_and_live_updates(tmp_path: Path):
     app = _make_test_app(tmp_path)
-    with TestClient(app) as client:
+    with _auth_client(app) as client:
         with client.websocket_connect("/ws") as ws:
             init_msg = ws.receive_json()
             assert init_msg["type"] == "init"
@@ -188,7 +198,7 @@ def test_dynamic_multi_zone_and_devices_endpoints(tmp_path: Path):
     assert [z.channel_index for z in cfg5.zones] == [0, 1, 2, 3, 4]
 
     app = _make_test_app(tmp_path)
-    with TestClient(app) as client:
+    with _auth_client(app) as client:
         devs_resp = client.get("/api/devices")
         assert devs_resp.status_code == 200
         assert "devices" in devs_resp.json()
@@ -234,11 +244,11 @@ def test_phone_streamer_ws_and_tls_cert(tmp_path: Path):
     assert cert_path2 == cert_path and key_path2 == key_path
 
     app = _make_test_app(tmp_path)
-    with TestClient(app) as client:
+    with _auth_client(app) as client:
         assert client.get("/phone").status_code == 200
         assert client.get("/static/phone.js").status_code == 200
         info = client.get("/api/phone-info").json()
-        assert info["primary_url"].endswith("/phone")
+        assert "/phone?token=" in info["primary_url"]
 
         with client.websocket_connect("/ws/remote-mic") as pws:
             pws.send_json(
@@ -291,9 +301,10 @@ def test_security_presets_pin_deterrence_qr_peaks_listen_and_webhook(tmp_path: P
         autostart=False,
         https_port=8443,
         settings_path=settings_file,
+        api_token="test-secret-token-1234567890",
     )
 
-    with TestClient(app) as client:
+    with _auth_client(app) as client:
         # QR code SVG
         qr_resp = client.get("/api/phone-qr")
         assert qr_resp.status_code == 200

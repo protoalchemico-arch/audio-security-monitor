@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import io
 import json
+import os
 import queue
 import re
+import secrets
 import threading
 import time
 import wave
@@ -15,12 +18,12 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import numpy as np
 import segno
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -34,6 +37,94 @@ from .tls import detect_lan_ips
 from .zone import ZoneEvent
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+SESSION_COOKIE_NAME = "audio_sec_session"
+
+_LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign In • Audio Security Monitor</title>
+  <style>
+    body { margin:0; min-height:100vh; display:grid; place-items:center; background:#090d14; color:#e6edf7; font-family:system-ui,sans-serif; }
+    .card { width:min(380px,92vw); background:#111824; border:1px solid #233046; border-radius:12px; padding:24px; display:flex; flex-direction:column; gap:14px; }
+    h1 { margin:0; font-size:1.1rem; }
+    p { margin:0; font-size:0.85rem; color:#8b9bb4; }
+    input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #334766; background:#0b1320; color:#e6edf7; font-family:monospace; }
+    button { padding:10px 14px; border-radius:8px; border:1px solid #3b82f6; background:rgba(59,130,246,0.25); color:#dbeafe; font-weight:600; cursor:pointer; }
+    .err { color:#f87171; font-size:0.82rem; min-height:1.1em; }
+  </style>
+</head>
+<body>
+  <form class="card" id="login-form">
+    <h1>Audio Security Monitor</h1>
+    <p>Enter the API access token printed in the server console to sign in.</p>
+    <input type="password" id="token-input" placeholder="Access token" required autofocus autocomplete="current-password" />
+    <button type="submit">Sign In</button>
+    <div class="err" id="err"></div>
+  </form>
+  <script>
+    document.getElementById("login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const err = document.getElementById("err");
+      err.textContent = "";
+      const token = document.getElementById("token-input").value.trim();
+      const resp = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({token})
+      });
+      if (resp.ok) { location.reload(); } else { err.textContent = "Invalid access token."; }
+    });
+  </script>
+</body>
+</html>"""
+
+
+class AuthLoginRequest(BaseModel):
+    token: str = Field(..., min_length=1, max_length=256)
+
+
+def _extract_bearer(auth_header: Optional[str]) -> Optional[str]:
+    if not auth_header:
+        return None
+    parts = auth_header.strip().split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return None
+
+
+def _tokens_match(candidate: Optional[str], expected: str) -> bool:
+    if not candidate or not expected:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _check_ws_origin(ws: WebSocket) -> bool:
+    """Reject cross-site WebSocket connections when an Origin header is supplied."""
+    origin = ws.headers.get("origin")
+    if not origin:
+        return True
+    host = ws.headers.get("host")
+    if not host:
+        return False
+    try:
+        parsed = urlparse(origin)
+        return parsed.netloc.lower() == host.lower()
+    except Exception:
+        return False
+
+
+def _is_ws_authenticated(ws: WebSocket, expected_token: str) -> bool:
+    if not _check_ws_origin(ws):
+        return False
+    candidates = (
+        _extract_bearer(ws.headers.get("authorization")),
+        ws.headers.get("x-api-key"),
+        ws.cookies.get(SESSION_COOKIE_NAME),
+        ws.query_params.get("token"),
+    )
+    return any(_tokens_match(c, expected_token) for c in candidates)
 
 _FILENAME_RE = re.compile(
     r"^(?P<date>\d{8})_(?P<time>\d{6})(?:_(?P<ms>\d{3}))?_"
@@ -287,8 +378,14 @@ def create_app(
     https_port: Optional[int] = None,
     http_port: int = 8080,
     settings_path: Optional[Path] = None,
+    api_token: Optional[str] = None,
 ) -> FastAPI:
     """Create the FastAPI web application wired to an AudioSecurityMonitor."""
+    resolved_token = (
+        api_token
+        if api_token is not None and api_token.strip()
+        else (os.environ.get("AUDIO_SECURITY_TOKEN", "").strip() or secrets.token_urlsafe(32))
+    )
     cfg = config or MonitorConfig(show_meter=False)
     zone_names = {z.slug: z.name for z in cfg.zones}
     hub = _ConnectionHub()
@@ -407,14 +504,77 @@ def create_app(
     app.state.monitor = monitor
     app.state.hub = hub
     app.state.recent_alerts = recent_alerts
+    app.state.api_token = resolved_token
 
     @app.middleware("http")
-    async def no_cache_static(request, call_next):
-        response = await call_next(request)
+    async def auth_and_cache_middleware(request: Request, call_next):
         path = request.url.path
+        set_session_cookie = False
+
+        # Only POST /api/auth/login is reachable without prior authentication
+        if not (path == "/api/auth/login" and request.method == "POST"):
+            header_token = _extract_bearer(request.headers.get("authorization"))
+            api_key = request.headers.get("x-api-key")
+            cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+            query_token = request.query_params.get("token") if path in ("/", "/phone") else None
+
+            authed = (
+                _tokens_match(header_token, resolved_token)
+                or _tokens_match(api_key, resolved_token)
+                or _tokens_match(cookie_token, resolved_token)
+            )
+            if not authed and _tokens_match(query_token, resolved_token):
+                authed = True
+                set_session_cookie = True
+
+            if not authed:
+                accept = request.headers.get("accept", "")
+                if path in ("/", "/phone") and "text/html" in accept.lower():
+                    return HTMLResponse(
+                        content=_LOGIN_HTML,
+                        status_code=401,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Authentication required."},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+
+        response = await call_next(request)
+        if set_session_cookie:
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=resolved_token,
+                httponly=True,
+                samesite="strict",
+                secure=(request.url.scheme == "https"),
+                path="/",
+            )
         if path in ("/", "/phone") or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache, must-revalidate"
         return response
+
+    @app.post("/api/auth/login")
+    async def auth_login(request: Request, body: AuthLoginRequest) -> Response:
+        if not _tokens_match(body.token.strip(), resolved_token):
+            raise HTTPException(status_code=401, detail="Invalid access token.")
+        resp = JSONResponse({"authenticated": True})
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=resolved_token,
+            httponly=True,
+            samesite="strict",
+            secure=(request.url.scheme == "https"),
+            path="/",
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    async def auth_logout() -> Response:
+        resp = JSONResponse({"authenticated": False})
+        resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return resp
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -437,20 +597,18 @@ def create_app(
     async def get_phone_info() -> dict[str, Any]:
         lan_ips = detect_lan_ips()
         urls: list[str] = []
+        tok_q = f"?token={quote(resolved_token, safe='')}"
         if https_port is not None:
             for ip in lan_ips:
-                urls.append(f"https://{ip}:{https_port}/phone")
+                urls.append(f"https://{ip}:{https_port}/phone{tok_q}")
             if not urls:
-                urls.append(f"https://127.0.0.1:{https_port}/phone")
+                urls.append(f"https://127.0.0.1:{https_port}/phone{tok_q}")
         else:
-            for ip in lan_ips:
-                urls.append(f"http://{ip}:{http_port}/phone")
-            if not urls:
-                urls.append(f"http://127.0.0.1:{http_port}/phone")
+            urls.append(f"http://127.0.0.1:{http_port}/phone{tok_q}")
         return {
             "https_enabled": https_port is not None,
             "https_port": https_port,
-            "lan_ips": lan_ips,
+            "lan_ips": lan_ips if https_port is not None else [],
             "phone_urls": urls,
             "primary_url": urls[0],
         }
@@ -757,6 +915,9 @@ def create_app(
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
+        if not _is_ws_authenticated(ws, resolved_token):
+            await ws.close(code=1008)
+            return
         await ws.accept()
         await hub.add(ws)
         try:
@@ -848,6 +1009,9 @@ def create_app(
 
     @app.websocket("/ws/remote-mic")
     async def remote_mic_websocket(ws: WebSocket) -> None:
+        if not _is_ws_authenticated(ws, resolved_token):
+            await ws.close(code=1008)
+            return
         await ws.accept()
         registered_slug: Optional[str] = None
         last_feedback = 0.0
@@ -927,6 +1091,9 @@ def create_app(
 
     @app.websocket("/ws/listen/{slug}")
     async def listen_zone_websocket(ws: WebSocket, slug: str) -> None:
+        if not _is_ws_authenticated(ws, resolved_token):
+            await ws.close(code=1008)
+            return
         await ws.accept()
         try:
             sub_id, audio_q = monitor.subscribe_listen(slug)
