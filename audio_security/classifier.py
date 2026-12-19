@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
+import logging
 import threading
 import time
 import uuid
@@ -18,6 +20,8 @@ import numpy as np
 from .config import SmartFilterConfig
 from .dsp import resample_to_16k
 
+_logger = logging.getLogger(__name__)
+
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 DEFAULT_MODEL_PATH = MODELS_DIR / "yamnet.onnx"
 DEFAULT_CLASS_MAP_PATH = MODELS_DIR / "yamnet_class_map.csv"
@@ -26,12 +30,45 @@ YAMNET_ONNX_URLS: tuple[str, ...] = (
     "https://huggingface.co/mydubber-org/yamnet-onnx/resolve/main/yamnet.onnx",
     "https://huggingface.co/audiomagic/yamnet-onnx/resolve/main/yamnet.onnx",
 )
+YAMNET_ONNX_SHA256 = "844ee869ca5426d12c6aa1876280c40099487bda74827da1ccbeeaffbe7143dd"
 YAMNET_CLASS_MAP_URL = (
     "https://raw.githubusercontent.com/tensorflow/models/master/research/audioset/yamnet/yamnet_class_map.csv"
 )
+YAMNET_CLASS_MAP_SHA256 = "cdf24d193e196d9e95912a2667051ae203e92a2ba09449218ccb40ef787c6df2"
+
+SMART_FILTER_CONFIG_SCHEMA: dict[str, type] = {
+    "enabled": bool,
+    "highpass_enabled": bool,
+    "highpass_hz": float,
+    "adaptive_floor_enabled": bool,
+    "min_snr_db": float,
+    "min_confidence": float,
+    "analysis_window_seconds": float,
+    "ignore_cooldown_seconds": float,
+    "discard_ignored_clips": bool,
+    "allow_glass_break": bool,
+    "allow_voices": bool,
+    "allow_doors_footsteps": bool,
+    "allow_unclassified": bool,
+    "custom_ignore_threshold": float,
+}
 
 
-def _download_file(urls: Sequence[str], dest: Path, *, min_bytes: int = 1024) -> bool:
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _download_file(
+    urls: Sequence[str],
+    dest: Path,
+    *,
+    min_bytes: int = 1024,
+    expected_sha256: Optional[str] = None,
+) -> bool:
     import httpx
 
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -46,9 +83,23 @@ def _download_file(urls: Sequence[str], dest: Path, *, min_bytes: int = 1024) ->
                         for chunk in resp.iter_bytes(chunk_size=65536):
                             if chunk:
                                 fh.write(chunk)
-            if tmp.is_file() and tmp.stat().st_size >= min_bytes:
-                tmp.replace(dest)
-                return True
+            if not (tmp.is_file() and tmp.stat().st_size >= min_bytes):
+                tmp.unlink(missing_ok=True)
+                continue
+            if expected_sha256 is not None:
+                actual = _sha256_file(tmp)
+                if actual != expected_sha256.lower():
+                    _logger.error(
+                        "SHA-256 mismatch for %s from %s (expected %s, got %s)",
+                        dest.name,
+                        url,
+                        expected_sha256,
+                        actual,
+                    )
+                    tmp.unlink(missing_ok=True)
+                    continue
+            tmp.replace(dest)
+            return True
         except Exception:
             try:
                 tmp.unlink(missing_ok=True)
@@ -528,14 +579,32 @@ class SoundClassifier:
     def _init_model(self) -> None:
         try:
             if not self._class_map_path.is_file() and self._auto_download:
-                _download_file((YAMNET_CLASS_MAP_URL,), self._class_map_path, min_bytes=4096)
+                _download_file(
+                    (YAMNET_CLASS_MAP_URL,),
+                    self._class_map_path,
+                    min_bytes=4096,
+                    expected_sha256=YAMNET_CLASS_MAP_SHA256,
+                )
             if not self._model_path.is_file() and self._auto_download:
-                _download_file(YAMNET_ONNX_URLS, self._model_path, min_bytes=1_000_000)
+                _download_file(
+                    YAMNET_ONNX_URLS,
+                    self._model_path,
+                    min_bytes=1_000_000,
+                    expected_sha256=YAMNET_ONNX_SHA256,
+                )
 
             if not self._model_path.is_file():
                 raise FileNotFoundError(f"YAMNet ONNX model not found at {self._model_path}")
             if not self._class_map_path.is_file():
                 raise FileNotFoundError(f"YAMNet class map not found at {self._class_map_path}")
+
+            # Verify SHA-256 integrity of default bundled model before executing via onnxruntime
+            if self._model_path.resolve() == DEFAULT_MODEL_PATH.resolve():
+                actual_hash = _sha256_file(self._model_path)
+                if actual_hash != YAMNET_ONNX_SHA256:
+                    raise ValueError(
+                        f"YAMNet model SHA-256 verification failed (got {actual_hash})."
+                    )
 
             import onnxruntime as ort
 
@@ -554,6 +623,7 @@ class SoundClassifier:
         except Exception as exc:
             self._model_loaded = False
             self._load_error = str(exc)
+            _logger.warning("YAMNet AI classifier unavailable (degraded mode): %s", exc)
 
     @property
     def enabled(self) -> bool:
@@ -575,11 +645,28 @@ class SoundClassifier:
             return SmartFilterConfig(**self._config.__dict__)
 
     def update_config(self, **kwargs: Any) -> dict[str, Any]:
-        """Update any SmartFilterConfig fields live and return a fresh snapshot."""
+        """Update whitelisted SmartFilterConfig fields with type & range validation."""
+        coerced: dict[str, Any] = {}
+        for key, value in kwargs.items():
+            if value is None:
+                continue
+            expected_type = SMART_FILTER_CONFIG_SCHEMA.get(key)
+            if expected_type is None:
+                raise ValueError(f"Unsupported smart filter configuration field: {key!r}")
+            if expected_type is bool:
+                if not isinstance(value, bool):
+                    raise TypeError(f"Field {key!r} must be a boolean.")
+                coerced[key] = value
+            else:
+                if isinstance(value, bool):
+                    raise TypeError(f"Field {key!r} must be numeric, not boolean.")
+                num = float(value)
+                if not np.isfinite(num):
+                    raise ValueError(f"Field {key!r} must be finite.")
+                coerced[key] = num
+
         with self._lock:
-            for key, value in kwargs.items():
-                if value is None or not hasattr(self._config, key):
-                    continue
+            for key, value in coerced.items():
                 setattr(self._config, key, value)
             self._config.__post_init__()
         return self.snapshot()
@@ -589,6 +676,7 @@ class SoundClassifier:
             return {
                 **self._config.to_dict(),
                 "model_loaded": self._model_loaded,
+                "degraded_mode": bool(self._config.enabled and not self._model_loaded),
                 "load_error": self._load_error,
                 "stats": {
                     "analyzed": self._total_analyzed,

@@ -298,7 +298,9 @@ def test_high_analysis_queue_overflow_failsafe_and_listen_cleanup(tmp_path: Path
     monitor.remove_zone(z3["slug"])
     assert z3["slug"] not in monitor._listen_subs
 
-    # Fill _analysis_queue completely, then verify overflow fail-safe promotes zone to RECORDING + ALERT
+    # Simulate a saturated analysis queue (isolated from background consumer) to test overflow fail-safe
+    import queue as _queue
+
     dummy_req = AnalysisRequest(
         token=0,
         zone_slug="zone1",
@@ -311,8 +313,9 @@ def test_high_analysis_queue_overflow_failsafe_and_listen_cleanup(tmp_path: Path
         threshold_db=-35.0,
         samples=np.zeros(16, dtype=np.float32),
     )
-    while not monitor._analysis_queue.full():
-        monitor._analysis_queue.put_nowait(dummy_req)
+    full_q: _queue.Queue[AnalysisRequest] = _queue.Queue(maxsize=1)
+    full_q.put_nowait(dummy_req)
+    monitor._analysis_queue = full_q
 
     zm = monitor._find_zone("zone1")
     zm.configure_dsp(highpass_enabled=False, adaptive_floor_enabled=False, analysis_window_seconds=0.02)
@@ -337,3 +340,87 @@ def test_high_siren_test_rate_limit(tmp_path: Path):
         # 4th forced test within the 60s window must be rate-limited
         r4 = client.post("/api/siren/test")
         assert r4.status_code == 429
+
+
+def test_medium_nan_guard_ambient_reset_and_classifier_whitelist(tmp_path: Path):
+    import numpy as np
+    from audio_security.classifier import SoundClassifier
+    from audio_security.config import SmartFilterConfig, ZoneConfig
+    from audio_security.zone import ZoneMonitor
+
+    zm = ZoneMonitor(
+        ZoneConfig(name="Z1", slug="z1", channel_index=0, threshold_db=-30.0),
+        samplerate=1000,
+        adaptive_floor_enabled=True,
+        min_snr_db=10.0,
+    )
+    steady = np.full(500, 0.01, dtype=np.float32)
+    zm.process_block(steady)
+    baseline = zm.ambient_db
+    assert baseline is not None and np.isfinite(baseline)
+
+    # Feeding NaN/Inf must not poison ambient_db
+    zm.process_block(np.array([float("nan"), float("inf"), 0.5], dtype=np.float32))
+    assert zm.ambient_db == baseline
+
+    # Explicit reset clears ambient floor
+    zm.reset_ambient_floor()
+    assert zm.ambient_db is None
+
+    # Classifier config whitelist rejects unknown attributes and wrong types
+    clf = SoundClassifier(config=SmartFilterConfig(), load_model=False)
+    assert clf.snapshot()["degraded_mode"] is True
+    with pytest.raises(ValueError):
+        clf.update_config(arbitrary_attr=123)
+    with pytest.raises(TypeError):
+        clf.update_config(enabled="not-a-bool")
+    with pytest.raises(TypeError):
+        clf.update_config(highpass_hz=True)
+
+
+def test_medium_clip_retention_evicts_oldest_and_console_strips_ansi(tmp_path: Path):
+    import io
+    import numpy as np
+    from datetime import datetime
+    from audio_security.console import ConsoleReporter
+    from audio_security.recorder import ClipWriter
+    from audio_security.zone import ClipData, ZoneEvent
+
+    writer = ClipWriter(tmp_path, max_files=2)
+    writer.ensure_running()
+    for i in range(4):
+        clip = ClipData(
+            zone_name="Zone 1",
+            zone_slug="zone1",
+            channel_index=0,
+            samplerate=8000,
+            triggered_at=datetime(2026, 12, 19, 12, 0, i),
+            trigger_rms_db=-10.0,
+            max_rms_db=-10.0,
+            peak_db=-6.0,
+            samples=np.zeros(800, dtype=np.float32),
+        )
+        writer.enqueue(clip)
+    writer.stop()
+
+    remaining = list(tmp_path.glob("*.wav"))
+    assert len(remaining) == 2
+
+    # Console strips ANSI escape codes from user-controlled zone names
+    buf = io.StringIO()
+    rep = ConsoleReporter(show_meter=False, stream=buf)
+    rep.report_event(
+        ZoneEvent(
+            kind="ALERT",
+            zone_name="Evil\x1b[31mZone\x1b[0m",
+            zone_slug="evil",
+            channel_index=0,
+            timestamp=datetime.now(),
+            rms_db=-10.0,
+            peak_db=-5.0,
+            threshold_db=-35.0,
+        )
+    )
+    out = buf.getvalue()
+    assert "\x1b[" not in out
+    assert "EvilZone" in out

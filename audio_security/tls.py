@@ -1,8 +1,12 @@
-"""Self-signed local TLS certificate generator for secure LAN phone microphone streaming."""
+"""Self-signed local TLS certificate generator for secure LAN phone microphone streaming.
+
+Note: Self-signed certificates provide transport encryption only (not CA-verified identity).
+"""
 
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -105,5 +109,9 @@ def ensure_local_tls_cert(certs_dir: Path) -> tuple[Path, Path, list[str]]:
             encryption_algorithm=serialization.NoEncryption(),
         )
     )
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        pass
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     return cert_path, key_path, lan_ips

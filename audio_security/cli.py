@@ -362,9 +362,16 @@ def _run_web(
     sec_cfg = SecurityModeConfig()
     not_cfg = NotifierConfig()
     if load_saved and settings_file is not None:
-        saved = load_settings(settings_file)
-        if saved is not None:
-            sec_cfg, not_cfg = apply_saved_settings(config, saved)
+        try:
+            saved = load_settings(settings_file)
+            if saved is not None:
+                sec_cfg, not_cfg = apply_saved_settings(config, saved)
+        except ValueError as exc:
+            print(
+                f"[ERROR] {exc} — refusing to overwrite corrupted settings; fix or remove {settings_file}.",
+                file=sys.stderr,
+            )
+            return 1
 
     active_https_port: Optional[int] = None
     cert_path: Optional[Path] = None

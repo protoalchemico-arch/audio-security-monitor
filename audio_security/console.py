@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 from datetime import datetime
@@ -9,6 +10,13 @@ from typing import Sequence
 
 from .recorder import SavedClip
 from .zone import ClipData, ZoneEvent, ZoneMonitor, ZoneState
+
+_ANSI_CTRL_RE = re.compile(r"(\x1b\[[0-9;?]*[a-zA-Z]|[\x00-\x1f\x7f])")
+
+
+def _safe_label(text: str) -> str:
+    """Strip ANSI escape sequences and control characters from user-controlled labels."""
+    return _ANSI_CTRL_RE.sub("", str(text))
 
 
 def _bar(db: float, min_db: float = -80.0, max_db: float = 0.0, width: int = 16) -> str:
@@ -48,11 +56,12 @@ class ConsoleReporter:
                 if event.classification_confidence is not None
                 else ""
             )
-            cls_suffix = f" | AI={event.classification_label}{conf_str}"
+            cls_suffix = f" | AI={_safe_label(event.classification_label)}{conf_str}"
 
+        safe_zone = _safe_label(event.zone_name)
         if event.kind == "ALERT":
             line = (
-                f"[{ts}] [ALERT] {event.zone_name} (Input {event.channel_index + 1}) "
+                f"[{ts}] [ALERT] {safe_zone} (Input {event.channel_index + 1}) "
                 f"TRIGGERED{cls_suffix} | RMS={event.rms_db:6.1f} dBFS | Peak={event.peak_db:6.1f} dBFS "
                 f"(threshold={event.threshold_db:.1f} dBFS)"
             )
@@ -62,7 +71,7 @@ class ConsoleReporter:
                 self._stream.flush()
         elif event.kind == "IGNORED":
             line = (
-                f"[{ts}] [IGNORED] {event.zone_name} (Input {event.channel_index + 1}) "
+                f"[{ts}] [IGNORED] {safe_zone} (Input {event.channel_index + 1}) "
                 f"FILTERED{cls_suffix} | RMS={event.rms_db:6.1f} dBFS | Peak={event.peak_db:6.1f} dBFS"
             )
             with self._lock:

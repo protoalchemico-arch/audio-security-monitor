@@ -7,6 +7,7 @@ import contextlib
 import hmac
 import io
 import json
+import logging
 import os
 import queue
 import re
@@ -39,6 +40,7 @@ from .zone import ZoneEvent
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 SESSION_COOKIE_NAME = "audio_sec_session"
+_logger = logging.getLogger(__name__)
 
 _LOGIN_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -477,8 +479,8 @@ def create_app(
                 security=monitor.security.to_storage_dict(),
                 notifier=monitor.notifier.get_config().to_storage_dict(),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.warning("Failed to persist settings to %s: %s", settings_path, exc)
 
     async def telemetry_loop() -> None:
         while True:
@@ -715,6 +717,15 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         persist_all()
+        await hub.broadcast({"type": "zones_updated", "zones": monitor.get_zones_snapshot()})
+        return updated
+
+    @app.post("/api/zones/{slug}/reset-floor")
+    async def reset_zone_floor(slug: str) -> dict[str, Any]:
+        try:
+            updated = monitor.reset_zone_ambient_floor(slug)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         await hub.broadcast({"type": "zones_updated", "zones": monitor.get_zones_snapshot()})
         return updated
 
@@ -996,28 +1007,16 @@ def create_app(
                     except (ValueError, TypeError):
                         pass
                 elif msg_type == "set_smart_filter_config":
-                    allowed_keys = {
-                        "enabled",
-                        "highpass_enabled",
-                        "highpass_hz",
-                        "adaptive_floor_enabled",
-                        "min_snr_db",
-                        "min_confidence",
-                        "discard_ignored_clips",
-                        "allow_glass_break",
-                        "allow_voices",
-                        "allow_doors_footsteps",
-                        "allow_unclassified",
-                    }
-                    updates = {k: v for k, v in msg.items() if k in allowed_keys and v is not None}
-                    if updates:
-                        try:
+                    try:
+                        validated = SmartFilterUpdate(**{k: v for k, v in msg.items() if k != "type"})
+                        updates = validated.model_dump(exclude_none=True)
+                        if updates:
                             snapshot = monitor.update_smart_filter(**updates)
                             await hub.broadcast(
                                 {"type": "smart_filter_updated", "smart_filter": snapshot}
                             )
-                        except (ValueError, TypeError):
-                            pass
+                    except Exception:
+                        pass
         except WebSocketDisconnect:
             pass
         finally:

@@ -277,6 +277,11 @@ class ZoneMonitor:
         with self._lock:
             return self._ambient_db
 
+    def reset_ambient_floor(self) -> None:
+        """Explicitly clear the adaptive ambient noise floor so it re-baselines cleanly."""
+        with self._lock:
+            self._ambient_db = None
+
     @property
     def effective_threshold_db(self) -> float:
         with self._lock:
@@ -463,7 +468,10 @@ class ZoneMonitor:
             return [], None
 
         timestamp = now or datetime.now()
-        raw_mono = np.asarray(block, dtype=np.float32).copy()
+        raw_mono = np.asarray(block, dtype=np.float32).reshape(-1).copy()
+        # Reject non-finite audio blocks so NaN/Inf can never poison detection or ambient floor
+        if not np.isfinite(raw_mono).all():
+            return [], None
 
         events: list[ZoneEvent] = []
         completed_clip: Optional[ClipData] = None

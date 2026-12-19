@@ -270,11 +270,14 @@ def apply_saved_settings(
             mode = str(z.get("sensor_mode", "microphone"))
             if mode not in VALID_SENSOR_MODES:
                 mode = "microphone"
+            raw_slug = str(z.get("slug") or f"zone{idx + 1}")
+            clean_slug = re.sub(r"[^a-z0-9]+", "_", raw_slug.strip().lower()).strip("_") or f"zone{idx + 1}"
+            raw_ch = max(0, min(63, int(z.get("channel_index", idx))))
             loaded_zones.append(
                 ZoneConfig(
-                    name=str(z.get("name") or f"Zone {idx + 1}"),
-                    slug=str(z.get("slug") or f"zone{idx + 1}"),
-                    channel_index=max(0, int(z.get("channel_index", idx))),
+                    name=str(z.get("name") or f"Zone {idx + 1}")[:64],
+                    slug=clean_slug[:64],
+                    channel_index=raw_ch,
                     device=z.get("device"),
                     threshold_db=float(z.get("threshold_db", -35.0)),
                     armed=bool(z.get("armed", True)),

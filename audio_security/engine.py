@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterator, Optional
 import numpy as np
 import sounddevice as sd
 
-from .classifier import SoundClassifier
+from .classifier import SMART_FILTER_CONFIG_SCHEMA, SoundClassifier
 from .config import MAX_CHANNEL_INDEX, VALID_SENSOR_MODES, MonitorConfig, ZoneConfig
 from .console import ConsoleReporter
 from .device import DeviceSelection, resolve_input_device
@@ -122,11 +122,28 @@ class AudioSecurityMonitor:
         self._bg_thread: Optional[threading.Thread] = None
         self._event_queue: queue.Queue[ZoneEvent] = queue.Queue(maxsize=256)
         self._analysis_queue: queue.Queue[AnalysisRequest] = queue.Queue(maxsize=64)
+        self._channel_warned: set[str] = set()
         self._writer = ClipWriter(
             recordings_dir=config.recordings_dir,
             on_saved=self._on_clip_saved,
             on_error=self.reporter.report_error,
         )
+
+        # Dedicated engine-owned daemon threads so ONNX inference and entry/exit/schedule timers
+        # never block the monitor loop and still fire in remote-only / headless deployments.
+        self._inference_thread = threading.Thread(
+            target=self._inference_worker,
+            name="yamnet-inference-worker",
+            daemon=True,
+        )
+        self._inference_thread.start()
+
+        self._timer_thread = threading.Thread(
+            target=self._timer_worker,
+            name="security-timer-worker",
+            daemon=True,
+        )
+        self._timer_thread.start()
 
     def _build_zone_monitor(self, zcfg: ZoneConfig, samplerate: int) -> ZoneMonitor:
         sf = self.classifier.get_config()
@@ -178,6 +195,12 @@ class AudioSecurityMonitor:
             raise ValueError(f"sensor_mode must be one of {VALID_SENSOR_MODES}, got {mode!r}")
         zm = self._find_zone(slug)
         zm.set_sensor_mode(mode)
+        return zm.snapshot()
+
+    def reset_zone_ambient_floor(self, slug: str) -> dict[str, Any]:
+        """Explicitly reset a zone's adaptive ambient noise floor."""
+        zm = self._find_zone(slug)
+        zm.reset_ambient_floor()
         return zm.snapshot()
 
     def add_zone(
@@ -395,8 +418,12 @@ class AudioSecurityMonitor:
         return zm.snapshot()
 
     def update_smart_filter(self, **kwargs: Any) -> dict[str, Any]:
-        """Update smart DSP + AI filter settings live and propagate DSP changes to all zones."""
-        snapshot = self.classifier.update_config(**kwargs)
+        """Update whitelisted smart DSP + AI filter settings live and propagate DSP changes."""
+        filtered = {k: v for k, v in kwargs.items() if k in SMART_FILTER_CONFIG_SCHEMA and v is not None}
+        unknown = [k for k in kwargs if k not in SMART_FILTER_CONFIG_SCHEMA]
+        if unknown:
+            raise ValueError(f"Unknown smart filter fields: {unknown}")
+        snapshot = self.classifier.update_config(**filtered)
         sf = self.classifier.get_config()
         with self._zones_lock:
             zones_copy = list(self.zones)
@@ -412,8 +439,8 @@ class AudioSecurityMonitor:
         if self._on_smart_filter_change_cb is not None:
             try:
                 self._on_smart_filter_change_cb(snapshot)
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.warning("Smart filter callback failed: %s", exc)
         return snapshot
 
     def subscribe_listen(self, slug: str) -> tuple[str, queue.Queue[tuple[np.ndarray, int]]]:
@@ -482,12 +509,14 @@ class AudioSecurityMonitor:
                 zm.set_armed(True)
         elif mode == "NIGHT":
             has_contact = any(zm.sensor_mode in ("contact", "contact_tamper") for zm in zones_copy)
-            for idx, zm in enumerate(zones_copy):
-                should_arm = (
-                    zm.sensor_mode in ("contact", "contact_tamper") or idx == 0
-                    if has_contact
-                    else idx == 0
-                )
+            primary_slug = next(
+                (zm.config.slug for zm in zones_copy if zm.config.slug == "zone1"),
+                zones_copy[0].config.slug if zones_copy else "",
+            )
+            for zm in zones_copy:
+                is_contact = zm.sensor_mode in ("contact", "contact_tamper")
+                is_primary = zm.config.slug == primary_slug
+                should_arm = (is_contact or is_primary) if has_contact else is_primary
                 partial = zm.set_armed(should_arm)
                 if partial is not None:
                     self._writer.enqueue(partial)
@@ -651,7 +680,7 @@ class AudioSecurityMonitor:
             "dropped_analyses": self.dropped_analyses,
             "dropped_clips": self._writer.dropped_clips,
             "last_error": self.last_error,
-            "recordings_dir": str(self.config.recordings_dir.resolve()),
+            "recordings_dir": self.config.recordings_dir.name,
             "zones": self.get_zones_snapshot(),
             "siren": self.siren.snapshot(),
             "smart_filter": self.classifier.snapshot(),
@@ -681,7 +710,10 @@ class AudioSecurityMonitor:
         self.request_stop()
         if self._bg_thread is not None:
             self._bg_thread.join(timeout=timeout)
-            self._bg_thread = None
+            if not self._bg_thread.is_alive():
+                self._bg_thread = None
+            else:
+                _logger.warning("Background monitor thread did not stop within %.1fs", timeout)
 
     def _run_safe(self) -> None:
         try:
@@ -723,6 +755,14 @@ class AudioSecurityMonitor:
         for zm in stream_zones:
             ch = zm.config.channel_index
             if ch >= indata.shape[1]:
+                if zm.config.slug not in self._channel_warned:
+                    self._channel_warned.add(zm.config.slug)
+                    _logger.warning(
+                        "Zone %s requests channel %d, but stream only provides %d channel(s)",
+                        zm.config.slug,
+                        ch,
+                        indata.shape[1],
+                    )
                 continue
             ch_block = indata[:, ch]
             self._fanout_listen(zm.config.slug, ch_block, zm.samplerate)
@@ -750,42 +790,56 @@ class AudioSecurityMonitor:
             zones_copy = list(self.zones)
         self._process_stream_block(zones_copy, indata, frames, status)
 
-    def _drain_analyses(self) -> None:
+    def _inference_worker(self) -> None:
+        """Dedicated worker thread running ONNX classification off monitor & asyncio loops."""
         while True:
+            req = self._analysis_queue.get()
             try:
-                req = self._analysis_queue.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                zm = self._find_zone(req.zone_slug)
-            except KeyError:
-                continue
-
-            result = self.classifier.classify(req.samples, req.samplerate)
-            if result.allow:
-                event = zm.confirm_threat(
-                    req.token,
-                    label=result.label,
-                    category=result.category,
-                    confidence=result.confidence,
-                    top_classes=result.top_classes,
-                    event_id=result.event_id,
-                )
-            else:
-                event = zm.reject_as_noise(
-                    req.token,
-                    label=result.label,
-                    category=result.category,
-                    confidence=result.confidence,
-                    top_classes=result.top_classes,
-                    event_id=result.event_id,
-                    discard_clip=self.classifier.discard_ignored_clips,
-                )
-            if event is not None:
                 try:
-                    self._event_queue.put_nowait(event)
-                except queue.Full:
-                    pass
+                    zm = self._find_zone(req.zone_slug)
+                except KeyError:
+                    continue
+                result = self.classifier.classify(req.samples, req.samplerate)
+                if result.allow:
+                    event = zm.confirm_threat(
+                        req.token,
+                        label=result.label,
+                        category=result.category,
+                        confidence=result.confidence,
+                        top_classes=result.top_classes,
+                        event_id=result.event_id,
+                    )
+                else:
+                    event = zm.reject_as_noise(
+                        req.token,
+                        label=result.label,
+                        category=result.category,
+                        confidence=result.confidence,
+                        top_classes=result.top_classes,
+                        event_id=result.event_id,
+                        discard_clip=self.classifier.discard_ignored_clips,
+                    )
+                if event is not None:
+                    self._enqueue_event(event)
+                    if not self.running:
+                        self._drain_events()
+            except Exception as exc:
+                _logger.warning("Inference worker error: %s", exc)
+            finally:
+                self._analysis_queue.task_done()
+
+    def _timer_worker(self) -> None:
+        """Dedicated timer thread ensuring entry/exit delays and schedules fire reliably."""
+        while True:
+            time.sleep(0.25)
+            try:
+                self._tick_security_timers()
+            except Exception as exc:
+                _logger.warning("Security timer worker error: %s", exc)
+
+    def _drain_analyses(self) -> None:
+        # Classification now executes asynchronously on _inference_thread.
+        return
 
     def _drain_events(self, *, trigger_siren: bool = True) -> None:
         while True:
@@ -859,12 +913,15 @@ class AudioSecurityMonitor:
             # Rebuild any zone whose buffer sample rate doesn't match this device's actual rate
             aligned_zones: list[ZoneMonitor] = []
             with self._zones_lock:
+                by_slug = {item.config.slug: i for i, item in enumerate(self.zones)}
                 for zm in group_zones:
+                    pos = by_slug.get(zm.config.slug)
+                    if pos is None:
+                        continue
                     if zm.samplerate != samplerate:
                         replacement = self._build_zone_monitor(zm.config, samplerate=samplerate)
                         replacement.set_device_info(dev.index, dev.name)
-                        idx = self.zones.index(zm)
-                        self.zones[idx] = replacement
+                        self.zones[pos] = replacement
                         aligned_zones.append(replacement)
                     else:
                         zm.set_device_info(dev.index, dev.name)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import queue
 import threading
 import wave
@@ -11,6 +13,10 @@ from typing import Callable, Optional
 
 from .dsp import float32_to_pcm16
 from .zone import ClipData
+
+_logger = logging.getLogger(__name__)
+DEFAULT_MAX_SAVED_FILES = 500
+DEFAULT_MAX_RECORDINGS_BYTES = 500 * 1024 * 1024  # 500 MiB
 
 
 @dataclass(frozen=True)
@@ -22,7 +28,7 @@ class SavedClip:
 
 
 class ClipWriter:
-    """Thread-safe asynchronous WAV clip writer."""
+    """Thread-safe asynchronous WAV clip writer with retention/rotation limits."""
 
     def __init__(
         self,
@@ -30,10 +36,14 @@ class ClipWriter:
         on_saved: Optional[Callable[[SavedClip], None]] = None,
         on_error: Optional[Callable[[ClipData, Exception], None]] = None,
         max_queue_size: int = 32,
+        max_files: int = DEFAULT_MAX_SAVED_FILES,
+        max_total_bytes: int = DEFAULT_MAX_RECORDINGS_BYTES,
     ) -> None:
         self.recordings_dir = Path(recordings_dir)
         self._on_saved = on_saved
         self._on_error = on_error
+        self._max_files = max(1, int(max_files))
+        self._max_total_bytes = max(1024 * 1024, int(max_total_bytes))
         self._queue: queue.Queue[Optional[ClipData]] = queue.Queue(maxsize=max_queue_size)
         self._state_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -105,4 +115,29 @@ class ClipWriter:
             wf.setsampwidth(2)  # 16-bit PCM
             wf.setframerate(clip.samplerate)
             wf.writeframes(pcm_bytes)
+        try:
+            os.chmod(out_path, 0o600)
+        except OSError:
+            pass
+        self._enforce_retention()
         return SavedClip(path=out_path, clip=clip)
+
+    def _enforce_retention(self) -> None:
+        """Evict oldest WAV clips when file count or total disk usage exceeds retention limits."""
+        try:
+            files = sorted(
+                (p for p in self.recordings_dir.iterdir() if p.is_file() and p.suffix.lower() == ".wav"),
+                key=lambda p: (p.stat().st_mtime, p.name),
+            )
+            total_bytes = sum(p.stat().st_size for p in files)
+            while files and (len(files) > self._max_files or total_bytes > self._max_total_bytes):
+                oldest = files.pop(0)
+                try:
+                    size = oldest.stat().st_size
+                    oldest.unlink(missing_ok=True)
+                    total_bytes -= size
+                except OSError as exc:
+                    _logger.warning("Failed to evict old clip %s: %s", oldest, exc)
+                    break
+        except OSError:
+            pass
