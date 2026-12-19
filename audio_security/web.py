@@ -204,6 +204,7 @@ class NotifierConfigUpdate(BaseModel):
     telegram_chat_id: Optional[str] = None
     discord_webhook_url: Optional[str] = None
     attach_wav: Optional[bool] = None
+    confirm_attach_wav: bool = False
 
 
 class ExternalSensorEvent(BaseModel):
@@ -821,7 +822,10 @@ def create_app(
 
     @app.post("/api/notifications/config")
     async def update_notifications_config(body: NotifierConfigUpdate) -> dict[str, Any]:
-        snap = monitor.notifier.update_config(**body.model_dump(exclude_none=True))
+        try:
+            snap = monitor.notifier.update_config(**body.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         persist_all()
         await hub.broadcast({"type": "notifier_updated", "notifier": snap})
         return snap

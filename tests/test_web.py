@@ -358,10 +358,15 @@ def test_security_presets_pin_deterrence_qr_peaks_listen_and_webhook(tmp_path: P
         assert r_hook.status_code == 200
         assert r_hook.json()["accepted"] is True
 
-        # Notifier config
+        # Notifier config (requires explicit confirm_attach_wav for outbound WAV clips)
         r_not = client.post(
             "/api/notifications/config",
-            json={"enabled": True, "ntfy_url": "https://ntfy.sh/test-topic", "attach_wav": True},
+            json={
+                "enabled": True,
+                "ntfy_url": "https://ntfy.sh/test-topic",
+                "attach_wav": True,
+                "confirm_attach_wav": True,
+            },
         )
         assert r_not.status_code == 200
         assert r_not.json()["has_ntfy"] is True

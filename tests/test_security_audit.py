@@ -180,3 +180,59 @@ def test_pin_fail_closed_current_pin_and_hashed_persistence(tmp_path: Path):
     bad_file.write_text("{not valid json", encoding="utf-8")
     with pytest.raises(ValueError):
         load_settings(bad_file)
+
+
+def test_notifier_url_ssrf_allowlist_and_wav_confirmation(tmp_path: Path):
+    app = _make_secured_app(tmp_path)
+    with TestClient(app, headers={"Authorization": f"Bearer {app.state.api_token}"}) as client:
+        # Reject non-HTTPS, attacker domains, metadata/loopback IPs, embedded creds, and lookalike hosts
+        bad_ntfy = [
+            "http://ntfy.sh/topic",
+            "https://evil.example.com/exfil",
+            "https://ntfy.sh.evil.com/topic",
+            "https://127.0.0.1/topic",
+            "https://169.254.169.254/latest/meta-data",
+            "https://user:pass@ntfy.sh/topic",
+            "https://ntfy.sh:8443/topic",
+            "https://ntfy.sh/",
+        ]
+        for url in bad_ntfy:
+            r = client.post("/api/notifications/config", json={"ntfy_url": url})
+            assert r.status_code == 400, f"Should reject bad ntfy_url {url!r}"
+
+        bad_discord = [
+            "http://discord.com/api/webhooks/123/abc",
+            "https://evil.com/api/webhooks/123/abc",
+            "https://discord.com/not-a-webhook",
+            "https://discord.com/api/webhooks/../../admin",
+        ]
+        for url in bad_discord:
+            r = client.post("/api/notifications/config", json={"discord_webhook_url": url})
+            assert r.status_code == 400, f"Should reject bad discord_webhook_url {url!r}"
+
+        # Reject malformed Telegram bot token (prevents URL/path injection) and non-numeric chat_id
+        assert client.post("/api/notifications/config", json={"telegram_bot_token": "../evil"}).status_code == 400
+        assert client.post("/api/notifications/config", json={"telegram_chat_id": "abc"}).status_code == 400
+
+        # Enabling attach_wav requires explicit confirm_attach_wav=True
+        assert client.post("/api/notifications/config", json={"attach_wav": True}).status_code == 400
+
+        # Valid allowlisted HTTPS destinations + explicit WAV confirmation succeed
+        r_ok = client.post(
+            "/api/notifications/config",
+            json={
+                "enabled": True,
+                "ntfy_url": "https://ntfy.sh/my-home-alarm",
+                "discord_webhook_url": "https://discord.com/api/webhooks/123456789/abcdefTOKEN",
+                "telegram_bot_token": "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ_12345",
+                "telegram_chat_id": "-100123456789",
+                "attach_wav": True,
+                "confirm_attach_wav": True,
+            },
+        )
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["has_ntfy"] is True
+        assert body["has_discord"] is True
+        assert body["has_telegram"] is True
+        assert body["attach_wav"] is True

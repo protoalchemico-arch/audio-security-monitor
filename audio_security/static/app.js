@@ -1406,6 +1406,18 @@
   notifierConfigForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
     notifFeedback.textContent = "Saving…";
+    const wantsWav = notifAttachWav.checked;
+    let confirmedWav = false;
+    if (wantsWav) {
+      confirmedWav = window.confirm(
+        "Confirm sending recorded WAV audio clips outbound to your configured Telegram/Discord destination?"
+      );
+      if (!confirmedWav) {
+        notifAttachWav.checked = false;
+        notifFeedback.textContent = "Cancelled WAV attachment.";
+        return;
+      }
+    }
     const resp = await fetch("/api/notifications/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1415,13 +1427,17 @@
         telegram_bot_token: notifTgToken.value.trim(),
         telegram_chat_id: notifTgChat.value.trim(),
         discord_webhook_url: notifDiscord.value.trim(),
-        attach_wav: notifAttachWav.checked,
+        attach_wav: wantsWav,
+        confirm_attach_wav: confirmedWav,
       }),
     });
     if (resp.ok) {
       renderNotifier(await resp.json());
       notifFeedback.textContent = "Saved!";
       setTimeout(() => { notifFeedback.textContent = ""; }, 2000);
+    } else {
+      const err = await resp.json().catch(() => ({}));
+      notifFeedback.textContent = err.detail || "Invalid notification settings";
     }
   });
 

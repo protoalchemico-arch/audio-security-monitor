@@ -138,7 +138,7 @@ class NotifierConfig:
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     discord_webhook_url: str = ""
-    attach_wav: bool = True
+    attach_wav: bool = False
 
     def to_dict(self, *, mask_secrets: bool = True) -> dict[str, Any]:
         def _mask(val: str) -> str:
@@ -327,7 +327,7 @@ def apply_saved_settings(
             telegram_bot_token=str(raw_not.get("telegram_bot_token", "")),
             telegram_chat_id=str(raw_not.get("telegram_chat_id", "")),
             discord_webhook_url=str(raw_not.get("discord_webhook_url", "")),
-            attach_wav=bool(raw_not.get("attach_wav", True)),
+            attach_wav=bool(raw_not.get("attach_wav", False)),
         )
 
     return security_cfg, notifier_cfg

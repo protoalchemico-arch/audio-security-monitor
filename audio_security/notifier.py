@@ -3,13 +3,72 @@
 from __future__ import annotations
 
 import queue
+import re
 import threading
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 
 from .settings import NotifierConfig
+
+ALLOWED_NTFY_HOSTS: frozenset[str] = frozenset({"ntfy.sh"})
+ALLOWED_DISCORD_HOSTS: frozenset[str] = frozenset({"discord.com", "discordapp.com"})
+ALLOWED_TELEGRAM_HOSTS: frozenset[str] = frozenset({"api.telegram.org"})
+
+_TELEGRAM_TOKEN_RE = re.compile(r"^\d{5,16}:[A-Za-z0-9_-]{20,128}$")
+_TELEGRAM_CHAT_ID_RE = re.compile(r"^-?\d{1,24}$")
+
+
+def validate_notifier_url(
+    url: str,
+    allowed_hosts: frozenset[str],
+    *,
+    field_name: str = "URL",
+    required_path_prefix: str = "/",
+) -> str:
+    """Validate an outbound notifier URL against HTTPS-only and strict host/path allowlists."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"{field_name} must use https:// (got {parsed.scheme!r}).")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{field_name} must not contain embedded credentials.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field_name} has an invalid port.") from exc
+    if port not in (None, 443):
+        raise ValueError(f"{field_name} must use default HTTPS port 443.")
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if hostname not in allowed_hosts:
+        allowed_str = ", ".join(sorted(allowed_hosts))
+        raise ValueError(f"{field_name} host {hostname!r} is not allowlisted (allowed: {allowed_str}).")
+    path = parsed.path or ""
+    if ".." in path or not path.startswith(required_path_prefix) or len(path.strip("/")) == 0:
+        raise ValueError(f"{field_name} must include a valid path starting with {required_path_prefix!r}.")
+    return cleaned
+
+
+def validate_telegram_token(token: str) -> str:
+    cleaned = str(token or "").strip()
+    if not cleaned:
+        return ""
+    if not _TELEGRAM_TOKEN_RE.match(cleaned):
+        raise ValueError("Invalid Telegram bot token format.")
+    return cleaned
+
+
+def validate_telegram_chat_id(chat_id: str) -> str:
+    cleaned = str(chat_id or "").strip()
+    if not cleaned:
+        return ""
+    if not _TELEGRAM_CHAT_ID_RE.match(cleaned):
+        raise ValueError("Telegram chat_id must be a numeric ID.")
+    return cleaned
 
 
 class AlertNotifier:
@@ -17,7 +76,31 @@ class AlertNotifier:
 
     def __init__(self, config: Optional[NotifierConfig] = None) -> None:
         self._lock = threading.Lock()
-        self._config = config or NotifierConfig()
+        cfg = config or NotifierConfig()
+        # Defense-in-depth: sanitize any persisted/injected URLs on load
+        try:
+            cfg.ntfy_url = validate_notifier_url(cfg.ntfy_url, ALLOWED_NTFY_HOSTS, field_name="ntfy_url")
+        except ValueError:
+            cfg.ntfy_url = ""
+        try:
+            cfg.discord_webhook_url = validate_notifier_url(
+                cfg.discord_webhook_url,
+                ALLOWED_DISCORD_HOSTS,
+                field_name="discord_webhook_url",
+                required_path_prefix="/api/webhooks/",
+            )
+        except ValueError:
+            cfg.discord_webhook_url = ""
+        try:
+            cfg.telegram_bot_token = validate_telegram_token(cfg.telegram_bot_token)
+        except ValueError:
+            cfg.telegram_bot_token = ""
+        try:
+            cfg.telegram_chat_id = validate_telegram_chat_id(cfg.telegram_chat_id)
+        except ValueError:
+            cfg.telegram_chat_id = ""
+
+        self._config = cfg
         self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
         self._sent_count: int = 0
         self._last_error: Optional[str] = None
@@ -45,18 +128,50 @@ class AlertNotifier:
         telegram_chat_id: Optional[str] = None,
         discord_webhook_url: Optional[str] = None,
         attach_wav: Optional[bool] = None,
+        confirm_attach_wav: bool = False,
     ) -> dict[str, Any]:
+        # Validate every supplied URL/credential before mutating state
+        clean_ntfy = (
+            validate_notifier_url(ntfy_url, ALLOWED_NTFY_HOSTS, field_name="ntfy_url")
+            if ntfy_url is not None
+            else None
+        )
+        clean_discord = (
+            validate_notifier_url(
+                discord_webhook_url,
+                ALLOWED_DISCORD_HOSTS,
+                field_name="discord_webhook_url",
+                required_path_prefix="/api/webhooks/",
+            )
+            if (discord_webhook_url is not None and "••••" not in discord_webhook_url)
+            else None
+        )
+        clean_tg_token = (
+            validate_telegram_token(telegram_bot_token)
+            if (telegram_bot_token is not None and "••••" not in telegram_bot_token)
+            else None
+        )
+        clean_tg_chat = (
+            validate_telegram_chat_id(telegram_chat_id)
+            if telegram_chat_id is not None
+            else None
+        )
+
         with self._lock:
+            if attach_wav is True and not self._config.attach_wav and not confirm_attach_wav:
+                raise ValueError(
+                    "Enabling outbound WAV attachments requires explicit confirmation (confirm_attach_wav=true)."
+                )
             if enabled is not None:
                 self._config.enabled = bool(enabled)
-            if ntfy_url is not None:
-                self._config.ntfy_url = ntfy_url.strip()
-            if telegram_bot_token is not None and "••••" not in telegram_bot_token:
-                self._config.telegram_bot_token = telegram_bot_token.strip()
-            if telegram_chat_id is not None:
-                self._config.telegram_chat_id = telegram_chat_id.strip()
-            if discord_webhook_url is not None and "••••" not in discord_webhook_url:
-                self._config.discord_webhook_url = discord_webhook_url.strip()
+            if clean_ntfy is not None:
+                self._config.ntfy_url = clean_ntfy
+            if clean_tg_token is not None:
+                self._config.telegram_bot_token = clean_tg_token
+            if clean_tg_chat is not None:
+                self._config.telegram_chat_id = clean_tg_chat
+            if clean_discord is not None:
+                self._config.discord_webhook_url = clean_discord
             if attach_wav is not None:
                 self._config.attach_wav = bool(attach_wav)
             self._last_error = None
@@ -137,11 +252,13 @@ class AlertNotifier:
         wav_path: Optional[Path],
     ) -> list[str]:
         errors: list[str] = []
-        with httpx.Client(timeout=10.0) as client:
+        # Disable redirects to prevent SSRF bypass via open redirects
+        with httpx.Client(timeout=10.0, follow_redirects=False) as client:
             if cfg.ntfy_url and wav_path is None:
                 try:
+                    safe_ntfy = validate_notifier_url(cfg.ntfy_url, ALLOWED_NTFY_HOSTS, field_name="ntfy_url")
                     resp = client.post(
-                        cfg.ntfy_url,
+                        safe_ntfy,
                         content=message.encode("utf-8"),
                         headers={
                             "Title": title,
@@ -149,46 +266,55 @@ class AlertNotifier:
                             "Tags": "rotating_light",
                         },
                     )
-                    if resp.status_code >= 400:
+                    if resp.status_code >= 300:
                         errors.append(f"ntfy HTTP {resp.status_code}")
                 except Exception as exc:
                     errors.append(f"ntfy: {exc}")
 
             if cfg.telegram_bot_token and cfg.telegram_chat_id:
                 try:
-                    base = f"https://api.telegram.org/bot{cfg.telegram_bot_token}"
+                    safe_tok = validate_telegram_token(cfg.telegram_bot_token)
+                    safe_chat = validate_telegram_chat_id(cfg.telegram_chat_id)
+                    base = f"https://api.telegram.org/bot{safe_tok}"
+                    validate_notifier_url(f"{base}/sendMessage", ALLOWED_TELEGRAM_HOSTS, field_name="telegram")
                     if wav_path is not None and wav_path.is_file():
                         with wav_path.open("rb") as fh:
                             resp = client.post(
                                 f"{base}/sendAudio",
-                                data={"chat_id": cfg.telegram_chat_id, "caption": f"{title}\n{message}"},
+                                data={"chat_id": safe_chat, "caption": f"{title}\n{message}"},
                                 files={"audio": (wav_path.name, fh, "audio/wav")},
                             )
                     else:
                         resp = client.post(
                             f"{base}/sendMessage",
-                            json={"chat_id": cfg.telegram_chat_id, "text": f"🚨 {title}\n{message}"},
+                            json={"chat_id": safe_chat, "text": f"🚨 {title}\n{message}"},
                         )
-                    if resp.status_code >= 400:
+                    if resp.status_code >= 300:
                         errors.append(f"Telegram HTTP {resp.status_code}")
                 except Exception as exc:
                     errors.append(f"Telegram: {exc}")
 
             if cfg.discord_webhook_url:
                 try:
+                    safe_discord = validate_notifier_url(
+                        cfg.discord_webhook_url,
+                        ALLOWED_DISCORD_HOSTS,
+                        field_name="discord_webhook_url",
+                        required_path_prefix="/api/webhooks/",
+                    )
                     if wav_path is not None and wav_path.is_file():
                         with wav_path.open("rb") as fh:
                             resp = client.post(
-                                cfg.discord_webhook_url,
+                                safe_discord,
                                 data={"content": f"🚨 **{title}**\n{message}"},
                                 files={"file": (wav_path.name, fh, "audio/wav")},
                             )
                     else:
                         resp = client.post(
-                            cfg.discord_webhook_url,
+                            safe_discord,
                             json={"content": f"🚨 **{title}**\n{message}"},
                         )
-                    if resp.status_code >= 400:
+                    if resp.status_code >= 300:
                         errors.append(f"Discord HTTP {resp.status_code}")
                 except Exception as exc:
                     errors.append(f"Discord: {exc}")
