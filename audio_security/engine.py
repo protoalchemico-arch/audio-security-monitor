@@ -1,0 +1,898 @@
+"""Main audio capture engine supporting multi-channel and multi-device monitoring."""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import queue
+import re
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime
+from typing import Any, Callable, Iterator, Optional
+
+import numpy as np
+import sounddevice as sd
+
+from .classifier import SoundClassifier
+from .config import MonitorConfig, ZoneConfig
+from .console import ConsoleReporter
+from .device import DeviceSelection, resolve_input_device
+from .dsp import float32_to_pcm16, resample_to_16k
+from .notifier import AlertNotifier
+from .recorder import ClipWriter, SavedClip
+from .settings import NotifierConfig, SecurityModeConfig
+from .siren import SirenController
+from .zone import AnalysisRequest, ZoneEvent, ZoneMonitor
+
+
+@contextlib.contextmanager
+def _windows_com_scope() -> Iterator[None]:
+    """Initialize Windows COM on worker threads so PortAudio WASAPI callbacks succeed."""
+    if sys.platform != "win32":
+        yield
+        return
+    should_uninit = False
+    try:
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        hr = ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+        should_uninit = hr in (0, 1)  # S_OK or S_FALSE
+    except Exception:
+        should_uninit = False
+    try:
+        yield
+    finally:
+        if should_uninit:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def _slugify(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "_", text.strip().lower()).strip("_")
+    return cleaned or "zone"
+
+
+class AudioSecurityMonitor:
+    """Runs real-time multi-zone audio security monitoring across one or more audio interfaces."""
+
+    def __init__(
+        self,
+        config: MonitorConfig,
+        reporter: Optional[ConsoleReporter] = None,
+        on_event: Optional[Callable[[ZoneEvent], None]] = None,
+        on_saved: Optional[Callable[[SavedClip], None]] = None,
+        on_siren_change: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_smart_filter_change: Optional[Callable[[dict[str, Any]], None]] = None,
+        siren: Optional[SirenController] = None,
+        classifier: Optional[SoundClassifier] = None,
+        security_config: Optional[SecurityModeConfig] = None,
+        notifier: Optional[AlertNotifier] = None,
+    ) -> None:
+        self.config = config
+        self.reporter = reporter or ConsoleReporter(show_meter=config.show_meter)
+        self._on_event_cb = on_event
+        self._on_saved_cb = on_saved
+        self._on_smart_filter_change_cb = on_smart_filter_change
+
+        self.siren = siren or SirenController(
+            config=config.siren,
+            on_state_change=on_siren_change,
+        )
+        self.classifier = classifier or SoundClassifier(config=config.smart_filter)
+        self.security = security_config or SecurityModeConfig()
+        self.notifier = notifier or AlertNotifier(NotifierConfig())
+
+        # Security mode countdowns (exit/entry delay) and schedule state
+        self._sec_lock = threading.Lock()
+        self._exit_deadline: float = 0.0
+        self._exit_target_mode: Optional[str] = None
+        self._entry_deadline: float = 0.0
+        self._entry_reason: str = ""
+        self._last_schedule_minute: str = ""
+
+        # Live listen-in audio subscribers: slug -> {sub_id: Queue[bytes]}
+        self._listen_lock = threading.Lock()
+        self._listen_subs: dict[str, dict[str, queue.Queue[bytes]]] = {}
+
+        self.device: Optional[DeviceSelection] = None
+        self.active_devices: list[DeviceSelection] = []
+        self._zones_lock = threading.Lock()
+        self.zones: list[ZoneMonitor] = [
+            self._build_zone_monitor(z, samplerate=config.samplerate) for z in config.zones
+        ]
+        self.input_overflows: int = 0
+        self.total_frames: int = 0
+        self.running: bool = False
+        self.last_error: Optional[str] = None
+
+        self._stop_event = threading.Event()
+        self._bg_thread: Optional[threading.Thread] = None
+        self._event_queue: queue.Queue[ZoneEvent] = queue.Queue(maxsize=256)
+        self._analysis_queue: queue.Queue[AnalysisRequest] = queue.Queue(maxsize=64)
+        self._writer = ClipWriter(
+            recordings_dir=config.recordings_dir,
+            on_saved=self._on_clip_saved,
+            on_error=self.reporter.report_error,
+        )
+
+    def _build_zone_monitor(self, zcfg: ZoneConfig, samplerate: int) -> ZoneMonitor:
+        sf = self.classifier.get_config()
+        return ZoneMonitor(
+            zcfg,
+            samplerate=samplerate,
+            highpass_enabled=sf.highpass_enabled,
+            highpass_hz=sf.highpass_hz,
+            adaptive_floor_enabled=sf.adaptive_floor_enabled,
+            min_snr_db=sf.min_snr_db,
+            analysis_window_seconds=sf.analysis_window_seconds,
+            ignore_cooldown_seconds=sf.ignore_cooldown_seconds,
+        )
+
+    @property
+    def saved_clips(self) -> list[SavedClip]:
+        return list(self._writer.saved_clips)
+
+    def _find_zone(self, slug: str) -> ZoneMonitor:
+        with self._zones_lock:
+            for zm in self.zones:
+                if zm.config.slug == slug:
+                    return zm
+        raise KeyError(f"Unknown zone '{slug}'")
+
+    def get_zones_snapshot(self) -> list[dict[str, Any]]:
+        """Return live telemetry snapshots for all configured zones."""
+        with self._zones_lock:
+            zones_copy = list(self.zones)
+        return [zm.snapshot() for zm in zones_copy]
+
+    def set_zone_threshold(self, slug: str, threshold_db: float) -> dict[str, Any]:
+        """Adjust a zone's trigger threshold in dBFS live."""
+        zm = self._find_zone(slug)
+        zm.set_threshold(threshold_db)
+        return zm.snapshot()
+
+    def set_zone_armed(self, slug: str, armed: bool) -> dict[str, Any]:
+        """Arm or disarm a zone live, flushing any active recording if disarmed."""
+        zm = self._find_zone(slug)
+        partial = zm.set_armed(armed)
+        if partial is not None:
+            self._writer.enqueue(partial)
+        return zm.snapshot()
+
+    def set_zone_sensor_mode(self, slug: str, mode: str) -> dict[str, Any]:
+        """Switch a zone between Room Mic (AI) and Piezo Contact sensor modes live."""
+        zm = self._find_zone(slug)
+        zm.set_sensor_mode(mode)
+        return zm.snapshot()
+
+    def add_zone(
+        self,
+        *,
+        name: str,
+        channel_index: int,
+        device: Optional[str | int] = None,
+        threshold_db: float = -35.0,
+        sensor_mode: str = "microphone",
+        armed: bool = True,
+        slug: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Add a new monitoring zone (on the primary device or any additional audio device)."""
+        clean_name = name.strip() or f"Zone {len(self.zones) + 1}"
+        with self._zones_lock:
+            existing_slugs = {zm.config.slug for zm in self.zones}
+            base_slug = _slugify(slug or clean_name)
+            unique_slug = base_slug
+            suffix = 2
+            while unique_slug in existing_slugs:
+                unique_slug = f"{base_slug}_{suffix}"
+                suffix += 1
+
+            template = self.zones[0].config if self.zones else ZoneConfig(
+                name="Zone 1", slug="zone1", channel_index=0
+            )
+            zcfg = ZoneConfig(
+                name=clean_name,
+                slug=unique_slug,
+                channel_index=int(channel_index),
+                device=device,
+                threshold_db=float(threshold_db),
+                armed=bool(armed),
+                sensor_mode=sensor_mode,
+                pre_trigger_seconds=template.pre_trigger_seconds,
+                post_trigger_seconds=template.post_trigger_seconds,
+                max_clip_seconds=template.max_clip_seconds,
+            )
+            zm = self._build_zone_monitor(zcfg, samplerate=self.config.samplerate)
+            self.zones.append(zm)
+            self.config.zones = tuple(item.config for item in self.zones)
+        return zm.snapshot()
+
+    def remove_zone(self, slug: str) -> dict[str, Any]:
+        """Remove a monitoring zone (must keep at least 1 active zone)."""
+        with self._zones_lock:
+            if len(self.zones) <= 1:
+                raise ValueError("Cannot remove the last remaining monitoring zone.")
+            target_idx = None
+            for idx, zm in enumerate(self.zones):
+                if zm.config.slug == slug:
+                    target_idx = idx
+                    break
+            if target_idx is None:
+                raise KeyError(f"Unknown zone '{slug}'")
+            removed = self.zones.pop(target_idx)
+            self.config.zones = tuple(item.config for item in self.zones)
+
+        partial = removed.flush()
+        if partial is not None:
+            self._writer.enqueue(partial)
+        return removed.snapshot()
+
+    def register_remote_zone(
+        self,
+        *,
+        name: str,
+        samplerate: int = 16000,
+        sensor_mode: str = "microphone",
+        threshold_db: float = -35.0,
+        device_label: str = "Phone Mic (Wi-Fi)",
+        slug: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Register a wireless WebSocket microphone zone without restarting PortAudio streams."""
+        clean_name = name.strip() or "Phone Mic"
+        sr = max(8000, min(96000, int(samplerate)))
+        with self._zones_lock:
+            existing_slugs = {zm.config.slug for zm in self.zones}
+            base_slug = _slugify(slug or clean_name)
+            unique_slug = base_slug
+            suffix = 2
+            while unique_slug in existing_slugs:
+                unique_slug = f"{base_slug}_{suffix}"
+                suffix += 1
+
+            template = self.zones[0].config if self.zones else ZoneConfig(
+                name="Zone 1", slug="zone1", channel_index=0
+            )
+            zcfg = ZoneConfig(
+                name=clean_name,
+                slug=unique_slug,
+                channel_index=0,
+                device=None,
+                source_type="remote",
+                threshold_db=float(threshold_db),
+                armed=True,
+                sensor_mode=sensor_mode,
+                pre_trigger_seconds=template.pre_trigger_seconds,
+                post_trigger_seconds=template.post_trigger_seconds,
+                max_clip_seconds=template.max_clip_seconds,
+            )
+            zm = self._build_zone_monitor(zcfg, samplerate=sr)
+            zm.set_device_info(None, device_label)
+            self.zones.append(zm)
+            self.config.zones = tuple(item.config for item in self.zones)
+
+        # Ensure ClipWriter is running even if no local PortAudio stream is open
+        if self._writer._thread is None or not self._writer._thread.is_alive():
+            self._writer.start()
+        return zm.snapshot()
+
+    def unregister_remote_zone(self, slug: str) -> Optional[dict[str, Any]]:
+        """Remove a disconnected remote zone and flush any in-progress recording."""
+        removed: Optional[ZoneMonitor] = None
+        with self._zones_lock:
+            for idx, zm in enumerate(self.zones):
+                if zm.config.slug == slug and zm.config.source_type == "remote":
+                    removed = self.zones.pop(idx)
+                    self.config.zones = tuple(item.config for item in self.zones)
+                    break
+        if removed is None:
+            return None
+        partial = removed.flush()
+        if partial is not None:
+            self._writer.enqueue(partial)
+        return removed.snapshot()
+
+    def feed_remote_audio(self, slug: str, samples: np.ndarray) -> Optional[dict[str, Any]]:
+        """Ingest a 1D float32 mono audio chunk streamed from a remote phone WebSocket."""
+        try:
+            zm = self._find_zone(slug)
+        except KeyError:
+            return None
+
+        suppressed = self.siren.is_trigger_suppressed()
+        use_ai = self.classifier.ai_ready
+        self._fanout_listen(zm.config.slug, samples, zm.samplerate)
+        events, completed_clip = zm.process_block(
+            samples,
+            suppress_triggers=suppressed,
+            require_classification=use_ai,
+        )
+        for event in events:
+            try:
+                self._event_queue.put_nowait(event)
+            except queue.Full:
+                pass
+        req = zm.pop_pending_analysis()
+        if req is not None:
+            try:
+                self._analysis_queue.put_nowait(req)
+            except queue.Full:
+                pass
+        if completed_clip is not None:
+            self._writer.enqueue(completed_clip)
+
+        # If local PortAudio loop isn't running, drain analyses & events directly
+        if not self.running:
+            self._drain_analyses()
+            self._drain_events()
+        return zm.snapshot()
+
+    def update_smart_filter(self, **kwargs: Any) -> dict[str, Any]:
+        """Update smart DSP + AI filter settings live and propagate DSP changes to all zones."""
+        snapshot = self.classifier.update_config(**kwargs)
+        sf = self.classifier.get_config()
+        with self._zones_lock:
+            zones_copy = list(self.zones)
+        for zm in zones_copy:
+            zm.configure_dsp(
+                highpass_enabled=sf.highpass_enabled,
+                highpass_hz=sf.highpass_hz,
+                adaptive_floor_enabled=sf.adaptive_floor_enabled,
+                min_snr_db=sf.min_snr_db,
+                analysis_window_seconds=sf.analysis_window_seconds,
+                ignore_cooldown_seconds=sf.ignore_cooldown_seconds,
+            )
+        if self._on_smart_filter_change_cb is not None:
+            try:
+                self._on_smart_filter_change_cb(snapshot)
+            except Exception:
+                pass
+        return snapshot
+
+    def subscribe_listen(self, slug: str) -> tuple[str, queue.Queue[bytes]]:
+        """Subscribe to live 16 kHz mono PCM16 audio frames for a zone."""
+        self._find_zone(slug)
+        sub_id = uuid.uuid4().hex[:10]
+        q: queue.Queue[bytes] = queue.Queue(maxsize=24)
+        with self._listen_lock:
+            self._listen_subs.setdefault(slug, {})[sub_id] = q
+        return sub_id, q
+
+    def unsubscribe_listen(self, slug: str, sub_id: str) -> None:
+        with self._listen_lock:
+            bucket = self._listen_subs.get(slug)
+            if bucket is not None:
+                bucket.pop(sub_id, None)
+                if not bucket:
+                    self._listen_subs.pop(slug, None)
+
+    def _fanout_listen(self, slug: str, samples: np.ndarray, samplerate: int) -> None:
+        with self._listen_lock:
+            bucket = self._listen_subs.get(slug)
+            if not bucket:
+                return
+            queues = list(bucket.values())
+        wav16 = resample_to_16k(samples, samplerate)
+        if wav16.size == 0:
+            return
+        pcm = float32_to_pcm16(wav16)
+        for q in queues:
+            try:
+                q.put_nowait(pcm)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(pcm)
+                except queue.Empty:
+                    pass
+
+    def get_security_snapshot(self, now: Optional[float] = None) -> dict[str, Any]:
+        current = time.monotonic() if now is None else now
+        with self._sec_lock:
+            exit_rem = max(0.0, self._exit_deadline - current) if self._exit_deadline > 0 else 0.0
+            entry_rem = max(0.0, self._entry_deadline - current) if self._entry_deadline > 0 else 0.0
+            return {
+                **self.security.to_dict(include_pin=False),
+                "exit_countdown": round(exit_rem, 1),
+                "exit_target_mode": self._exit_target_mode if exit_rem > 0 else None,
+                "entry_countdown": round(entry_rem, 1),
+                "pending_alarm": entry_rem > 0,
+            }
+
+    def _apply_preset_arms(self, mode: str) -> None:
+        with self._zones_lock:
+            zones_copy = list(self.zones)
+        if mode == "DISARMED":
+            for zm in zones_copy:
+                partial = zm.set_armed(False)
+                if partial is not None:
+                    self._writer.enqueue(partial)
+        elif mode == "AWAY":
+            for zm in zones_copy:
+                zm.set_armed(True)
+        elif mode == "NIGHT":
+            has_contact = any(zm.sensor_mode in ("contact", "contact_tamper") for zm in zones_copy)
+            for idx, zm in enumerate(zones_copy):
+                should_arm = (
+                    zm.sensor_mode in ("contact", "contact_tamper") or idx == 0
+                    if has_contact
+                    else idx == 0
+                )
+                partial = zm.set_armed(should_arm)
+                if partial is not None:
+                    self._writer.enqueue(partial)
+
+    def set_security_mode(self, mode: str, *, pin: str = "") -> dict[str, Any]:
+        """Switch security preset (AWAY, NIGHT, DISARMED) with optional PIN and exit delay."""
+        target = mode.upper()
+        if target not in ("AWAY", "NIGHT", "DISARMED"):
+            raise ValueError(f"Unsupported security mode: {mode!r}")
+
+        with self._sec_lock:
+            if target == "DISARMED" and self.security.pin_code and pin != self.security.pin_code:
+                raise PermissionError("Invalid security PIN.")
+
+            self._entry_deadline = 0.0
+            self._entry_reason = ""
+            self._exit_deadline = 0.0
+            self._exit_target_mode = None
+
+            if target == "DISARMED":
+                self.security.mode = "DISARMED"
+                do_immediate = True
+            elif self.security.exit_delay_seconds > 0 and self.security.mode == "DISARMED":
+                self._exit_deadline = time.monotonic() + float(self.security.exit_delay_seconds)
+                self._exit_target_mode = target
+                do_immediate = False
+            else:
+                self.security.mode = target
+                do_immediate = True
+
+        if target == "DISARMED":
+            self.siren.stop()
+            self._apply_preset_arms("DISARMED")
+        elif do_immediate:
+            self._apply_preset_arms(target)
+        return self.get_security_snapshot()
+
+    def update_security_config(
+        self,
+        *,
+        exit_delay_seconds: Optional[int] = None,
+        entry_delay_seconds: Optional[int] = None,
+        pin_code: Optional[str] = None,
+        schedule_enabled: Optional[bool] = None,
+        schedule_arm_time: Optional[str] = None,
+        schedule_disarm_time: Optional[str] = None,
+        schedule_mode: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._sec_lock:
+            if exit_delay_seconds is not None:
+                self.security.exit_delay_seconds = max(0, min(120, int(exit_delay_seconds)))
+            if entry_delay_seconds is not None:
+                self.security.entry_delay_seconds = max(0, min(120, int(entry_delay_seconds)))
+            if pin_code is not None:
+                self.security.pin_code = str(pin_code).strip()[:16]
+            if schedule_enabled is not None:
+                self.security.schedule_enabled = bool(schedule_enabled)
+            if schedule_arm_time is not None:
+                self.security.schedule_arm_time = str(schedule_arm_time).strip()[:5]
+            if schedule_disarm_time is not None:
+                self.security.schedule_disarm_time = str(schedule_disarm_time).strip()[:5]
+            if schedule_mode is not None and schedule_mode in ("AWAY", "NIGHT"):
+                self.security.schedule_mode = schedule_mode
+        return self.get_security_snapshot()
+
+    def _tick_security_timers(self) -> None:
+        now_mono = time.monotonic()
+        arm_target: Optional[str] = None
+        fire_entry_reason: Optional[str] = None
+        sched_target: Optional[str] = None
+
+        with self._sec_lock:
+            if self._exit_deadline > 0 and now_mono >= self._exit_deadline:
+                arm_target = self._exit_target_mode or "AWAY"
+                self.security.mode = arm_target
+                self._exit_deadline = 0.0
+                self._exit_target_mode = None
+
+            if self._entry_deadline > 0 and now_mono >= self._entry_deadline:
+                fire_entry_reason = self._entry_reason or "entry_delay_expired"
+                self._entry_deadline = 0.0
+                self._entry_reason = ""
+
+            if self.security.schedule_enabled:
+                hhmm = datetime.now().strftime("%H:%M")
+                if hhmm != self._last_schedule_minute:
+                    if hhmm == self.security.schedule_arm_time:
+                        self._last_schedule_minute = hhmm
+                        sched_target = self.security.schedule_mode
+                        self.security.mode = sched_target
+                    elif hhmm == self.security.schedule_disarm_time:
+                        self._last_schedule_minute = hhmm
+                        sched_target = "DISARMED"
+                        self.security.mode = "DISARMED"
+
+        if arm_target is not None:
+            self._apply_preset_arms(arm_target)
+        if sched_target is not None:
+            if sched_target == "DISARMED":
+                self.siren.stop()
+            self._apply_preset_arms(sched_target)
+        if fire_entry_reason is not None:
+            self.siren.trigger(reason=fire_entry_reason)
+
+    def _trigger_alarm_with_entry_delay(self, reason: str) -> None:
+        with self._sec_lock:
+            delay = self.security.entry_delay_seconds
+            if delay > 0:
+                if self._entry_deadline <= 0:
+                    self._entry_deadline = time.monotonic() + float(delay)
+                    self._entry_reason = reason
+                return
+        self.siren.trigger(reason=reason)
+
+    def get_status(self) -> dict[str, Any]:
+        """Return overall monitor status and per-zone snapshots for API/WebSocket consumers."""
+        device_dict = None
+        if self.device is not None:
+            device_dict = {
+                "index": self.device.index,
+                "name": self.device.name,
+                "hostapi": self.device.hostapi,
+                "max_input_channels": self.device.max_input_channels,
+                "default_samplerate": self.device.default_samplerate,
+            }
+        devices_list = [
+            {
+                "index": d.index,
+                "name": d.name,
+                "hostapi": d.hostapi,
+                "max_input_channels": d.max_input_channels,
+                "default_samplerate": d.default_samplerate,
+            }
+            for d in self.active_devices
+        ]
+        return {
+            "running": self.running,
+            "device": device_dict,
+            "devices": devices_list,
+            "samplerate": self.config.samplerate,
+            "blocksize": self.config.blocksize,
+            "overflows": self.input_overflows,
+            "last_error": self.last_error,
+            "recordings_dir": str(self.config.recordings_dir.resolve()),
+            "zones": self.get_zones_snapshot(),
+            "siren": self.siren.snapshot(),
+            "smart_filter": self.classifier.snapshot(),
+            "security": self.get_security_snapshot(),
+            "notifier": self.notifier.snapshot(mask_secrets=True),
+        }
+
+    def request_stop(self) -> None:
+        """Signal the monitor loop to stop gracefully (safe from signal handlers)."""
+        self._stop_event.set()
+
+    def start_background(self) -> None:
+        """Start monitoring in a background daemon thread (used by the web GUI)."""
+        if self._bg_thread is not None and self._bg_thread.is_alive():
+            return
+        self._stop_event.clear()
+        self.last_error = None
+        self._bg_thread = threading.Thread(
+            target=self._run_safe,
+            name="audio-security-monitor",
+            daemon=True,
+        )
+        self._bg_thread.start()
+
+    def stop_background(self, timeout: float = 10.0) -> None:
+        """Stop the background monitor thread and wait for clean shutdown."""
+        self.request_stop()
+        if self._bg_thread is not None:
+            self._bg_thread.join(timeout=timeout)
+            self._bg_thread = None
+
+    def _run_safe(self) -> None:
+        try:
+            self.run()
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.running = False
+            self.reporter.info(f"[ERROR] Audio monitor stopped with error: {exc}")
+
+    def _on_clip_saved(self, saved: SavedClip) -> None:
+        self.reporter.report_saved(saved)
+        clip = saved.clip
+        self.notifier.notify_clip(
+            title=f"Saved Clip — {clip.zone_name}",
+            message=f"{clip.duration_seconds:.1f}s clip | Peak {clip.peak_db:.1f} dBFS",
+            wav_path=saved.path,
+        )
+        if self._on_saved_cb is not None:
+            try:
+                self._on_saved_cb(saved)
+            except Exception:
+                pass
+
+    def _process_stream_block(
+        self,
+        stream_zones: list[ZoneMonitor],
+        indata: np.ndarray,
+        frames: int,
+        status: sd.CallbackFlags,
+    ) -> None:
+        if status.input_overflow:
+            self.input_overflows += 1
+
+        self.total_frames += frames
+
+        suppressed = self.siren.is_trigger_suppressed()
+        use_ai = self.classifier.ai_ready
+
+        for zm in stream_zones:
+            ch = zm.config.channel_index
+            if ch >= indata.shape[1]:
+                continue
+            ch_block = indata[:, ch]
+            self._fanout_listen(zm.config.slug, ch_block, zm.samplerate)
+            events, completed_clip = zm.process_block(
+                ch_block,
+                suppress_triggers=suppressed,
+                require_classification=use_ai,
+            )
+            for event in events:
+                try:
+                    self._event_queue.put_nowait(event)
+                except queue.Full:
+                    pass
+            req = zm.pop_pending_analysis()
+            if req is not None:
+                try:
+                    self._analysis_queue.put_nowait(req)
+                except queue.Full:
+                    pass
+            if completed_clip is not None:
+                self._writer.enqueue(completed_clip)
+
+    def _audio_callback(
+        self,
+        indata: np.ndarray,
+        frames: int,
+        time_info,
+        status: sd.CallbackFlags,
+    ) -> None:
+        with self._zones_lock:
+            zones_copy = list(self.zones)
+        self._process_stream_block(zones_copy, indata, frames, status)
+
+    def _drain_analyses(self) -> None:
+        while True:
+            try:
+                req = self._analysis_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                zm = self._find_zone(req.zone_slug)
+            except KeyError:
+                continue
+
+            result = self.classifier.classify(req.samples, req.samplerate)
+            if result.allow:
+                event = zm.confirm_threat(
+                    req.token,
+                    label=result.label,
+                    category=result.category,
+                    confidence=result.confidence,
+                    top_classes=result.top_classes,
+                    event_id=result.event_id,
+                )
+            else:
+                event = zm.reject_as_noise(
+                    req.token,
+                    label=result.label,
+                    category=result.category,
+                    confidence=result.confidence,
+                    top_classes=result.top_classes,
+                    event_id=result.event_id,
+                    discard_clip=self.classifier.discard_ignored_clips,
+                )
+            if event is not None:
+                try:
+                    self._event_queue.put_nowait(event)
+                except queue.Full:
+                    pass
+
+    def _drain_events(self, *, trigger_siren: bool = True) -> None:
+        while True:
+            try:
+                event = self._event_queue.get_nowait()
+            except queue.Empty:
+                break
+            self.reporter.report_event(event)
+            if trigger_siren and event.kind == "ALERT":
+                self._trigger_alarm_with_entry_delay(event.zone_slug)
+                cls_info = (
+                    f" ({event.classification_label} {event.classification_confidence * 100:.0f}%)"
+                    if event.classification_label and event.classification_confidence is not None
+                    else f" ({event.classification_label})"
+                    if event.classification_label
+                    else ""
+                )
+                self.notifier.notify_alert(
+                    title=f"Security Alert — {event.zone_name}{cls_info}",
+                    message=f"RMS {event.rms_db:.1f} dBFS | Peak {event.peak_db:.1f} dBFS (threshold {event.threshold_db:.1f} dBFS)",
+                )
+            if self._on_event_cb is not None:
+                try:
+                    self._on_event_cb(event)
+                except Exception:
+                    pass
+
+    def _resolve_device_groups(self) -> list[tuple[DeviceSelection, int, int, list[ZoneMonitor]]]:
+        """Group configured local PortAudio zones by resolved device and align sample rates."""
+        with self._zones_lock:
+            zones_copy = [zm for zm in self.zones if zm.config.source_type == "local"]
+
+        if not zones_copy:
+            return []
+
+        # Determine minimum required channels for each distinct selector before resolving
+        selector_min_ch: dict[Optional[str | int], int] = {}
+        for zm in zones_copy:
+            sel = zm.config.device if zm.config.device is not None else self.config.device
+            needed = zm.config.channel_index + 1
+            if sel not in selector_min_ch or needed > selector_min_ch[sel]:
+                selector_min_ch[sel] = needed
+
+        resolved_by_selector: dict[Optional[str | int], DeviceSelection] = {}
+        for sel, min_ch in selector_min_ch.items():
+            resolved_by_selector[sel] = resolve_input_device(selector=sel, min_channels=min_ch)
+
+        grouped: dict[int, tuple[DeviceSelection, list[ZoneMonitor]]] = {}
+        for zm in zones_copy:
+            sel = zm.config.device if zm.config.device is not None else self.config.device
+            dev = resolved_by_selector[sel]
+            if dev.index not in grouped:
+                grouped[dev.index] = (dev, [])
+            grouped[dev.index][1].append(zm)
+
+        plans: list[tuple[DeviceSelection, int, int, list[ZoneMonitor]]] = []
+        for dev, group_zones in grouped.values():
+            channels = max(zm.config.channel_index for zm in group_zones) + 1
+            samplerate = self.config.samplerate
+            try:
+                sd.check_input_settings(
+                    device=dev.index,
+                    channels=channels,
+                    samplerate=samplerate,
+                    dtype="float32",
+                )
+            except Exception:
+                if dev.default_samplerate > 0 and dev.default_samplerate != samplerate:
+                    samplerate = dev.default_samplerate
+
+            # Rebuild any zone whose buffer sample rate doesn't match this device's actual rate
+            aligned_zones: list[ZoneMonitor] = []
+            with self._zones_lock:
+                for zm in group_zones:
+                    if zm.samplerate != samplerate:
+                        replacement = self._build_zone_monitor(zm.config, samplerate=samplerate)
+                        replacement.set_device_info(dev.index, dev.name)
+                        idx = self.zones.index(zm)
+                        self.zones[idx] = replacement
+                        aligned_zones.append(replacement)
+                    else:
+                        zm.set_device_info(dev.index, dev.name)
+                        aligned_zones.append(zm)
+
+            plans.append((dev, channels, samplerate, aligned_zones))
+
+        return plans
+
+    def run(self) -> None:
+        """Open all required input streams and monitor until stopped or duration expires."""
+        with _windows_com_scope():
+            self._run_loop()
+
+    def _run_loop(self) -> None:
+        self._stop_event.clear()
+        self.last_error = None
+
+        plans = self._resolve_device_groups()
+        if not plans:
+            self.active_devices = []
+            self.device = None
+            return
+
+        self.active_devices = [dev for dev, _ch, _sr, _zms in plans]
+        self.device = self.active_devices[0]
+        if len(plans) == 1:
+            self.config.samplerate = plans[0][2]
+
+        self._writer.start()
+
+        sf_snap = self.classifier.snapshot()
+        sf_desc = (
+            f"ON (YAMNet={'ready' if sf_snap['model_loaded'] else 'unavailable'}, "
+            f"HPF={sf_snap['highpass_hz']:.0f}Hz {'on' if sf_snap['highpass_enabled'] else 'off'}, "
+            f"SNR=+{sf_snap['min_snr_db']:.0f}dB {'on' if sf_snap['adaptive_floor_enabled'] else 'off'})"
+            if sf_snap["enabled"]
+            else "OFF (threshold only)"
+        )
+        device_lines = "\n".join(
+            f"  Device       : [{dev.index}] {dev.name} ({dev.hostapi}) | {sr} Hz | {ch} ch"
+            for dev, ch, sr, _zms in plans
+        )
+        with self._zones_lock:
+            zones_copy = list(self.zones)
+        zone_summary = ", ".join(
+            f"{zm.config.name}=In{zm.config.channel_index + 1} [{zm.sensor_mode}]"
+            f" (thresh {zm.config.threshold_db:.1f} dBFS)"
+            for zm in zones_copy
+        )
+        self.reporter.info(
+            f"Starting audio security monitor\n"
+            f"{device_lines}\n"
+            f"  Smart Filter : {sf_desc}\n"
+            f"  Zones ({len(zones_copy)})   : {zone_summary}\n"
+            f"  Recordings   : {self.config.recordings_dir.resolve()}"
+        )
+
+        start_monotonic = time.monotonic()
+        last_meter = 0.0
+
+        try:
+            with contextlib.ExitStack() as stack:
+                for dev, channels, samplerate, group_zones in plans:
+                    def _make_cb(target_zones: list[ZoneMonitor]):
+                        def _cb(indata, frames, time_info, status):
+                            self._process_stream_block(target_zones, indata, frames, status)
+                        return _cb
+
+                    stack.enter_context(
+                        sd.InputStream(
+                            device=dev.index,
+                            channels=channels,
+                            samplerate=samplerate,
+                            blocksize=self.config.blocksize,
+                            dtype="float32",
+                            callback=_make_cb(group_zones),
+                        )
+                    )
+
+                self.running = True
+                while not self._stop_event.is_set():
+                    self._tick_security_timers()
+                    self._drain_analyses()
+                    self._drain_events()
+                    now_mono = time.monotonic()
+                    if self.config.duration is not None and (now_mono - start_monotonic) >= self.config.duration:
+                        break
+                    if (now_mono - last_meter) >= self.config.meter_interval:
+                        with self._zones_lock:
+                            self.reporter.render_meter(list(self.zones))
+                        last_meter = now_mono
+                    self._stop_event.wait(timeout=0.05)
+        finally:
+            self.running = False
+            self.siren.stop()
+            with self._zones_lock:
+                zones_copy = list(self.zones)
+            for zm in zones_copy:
+                partial = zm.flush()
+                if partial is not None:
+                    self._writer.enqueue(partial)
+            self._drain_events(trigger_siren=False)
+            self._writer.stop()
+            self.reporter.finish()
+            elapsed = time.monotonic() - start_monotonic
+            self.reporter.info(
+                f"Monitor stopped after {elapsed:.1f}s | "
+                f"clips saved={len(self._writer.saved_clips)} | "
+                f"overflows={self.input_overflows}"
+            )

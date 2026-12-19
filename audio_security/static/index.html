@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Audio Security Monitor</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261219" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <span class="pulse-ring"></span>
+          <span class="core-dot"></span>
+        </div>
+        <div>
+          <h1>Audio Security Monitor</h1>
+          <p class="subtitle" id="device-meta">Connecting to audio engine…</p>
+        </div>
+      </div>
+
+      <div class="topbar-status">
+        <span class="pill pill-muted" id="overflow-pill" title="PortAudio input overflows">Overflows: 0</span>
+        <span class="pill pill-connecting" id="ws-pill">CONNECTING</span>
+        <label class="siren-header-toggle" title="Enable or disable audible siren on zone alerts">
+          <input type="checkbox" id="siren-enabled-toggle" checked />
+          <span class="toggle-track"><span class="toggle-thumb"></span></span>
+          <span class="siren-toggle-label" id="siren-enabled-label">Siren Enabled</span>
+        </label>
+        <button class="btn btn-secondary" id="toggle-settings-btn" type="button" title="Configure delays, PIN, schedule, and push notifications">
+          Alerts &amp; Schedule
+        </button>
+        <button class="btn btn-secondary" id="reconnect-btn" type="button" title="Reconnect PortAudio input stream">
+          Reconnect Audio
+        </button>
+      </div>
+    </header>
+
+    <div class="banner banner-error hidden" id="error-banner" role="alert">
+      <div>
+        <strong>Audio stream offline:</strong>
+        <span id="error-text"></span>
+      </div>
+      <button class="btn btn-danger-outline" id="banner-reconnect-btn" type="button">Retry</button>
+    </div>
+
+    <main class="main-grid">
+      <!-- Security Mode Bar (Away / Night / Disarmed + Entry/Exit Countdown) -->
+      <section class="card security-bar" id="security-bar" aria-label="Security Mode">
+        <div class="security-bar-left">
+          <div class="siren-title-group">
+            <h2>Security Mode</h2>
+            <span class="pill pill-live" id="sec-mode-pill">AWAY</span>
+            <span class="pill pill-connecting hidden" id="sec-countdown-pill">EXIT 15s</span>
+          </div>
+          <div class="preset-group" role="group" aria-label="Security mode presets">
+            <button class="btn btn-sm preset-btn is-active" data-sec-mode="AWAY" type="button">Away (All)</button>
+            <button class="btn btn-sm preset-btn" data-sec-mode="NIGHT" type="button">Night (Perimeter)</button>
+            <button class="btn btn-sm preset-btn" data-sec-mode="DISARMED" type="button">Disarm</button>
+          </div>
+        </div>
+        <div class="security-bar-right">
+          <span class="smart-last" id="sec-meta-readout">Auto-saved to settings.json</span>
+          <span class="pill pill-muted" id="notif-status-pill">Push: Off</span>
+        </div>
+      </section>
+
+      <!-- Collapsible Settings Drawer: Delays, PIN, Schedule & Push Notifications -->
+      <section class="card settings-drawer hidden" id="settings-drawer" aria-label="Alerts, Delays & Schedule Settings">
+        <div class="phone-connect-head">
+          <div>
+            <h3>Security Delays, Schedule &amp; Push Notifications</h3>
+            <p class="card-sub">All changes auto-save to <code>settings.json</code> and restore on restart.</p>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="close-settings-btn" type="button">Close</button>
+        </div>
+
+        <div class="settings-two-col">
+          <form class="settings-box" id="security-config-form">
+            <h4>Delays, PIN &amp; Daily Auto-Arm</h4>
+            <div class="settings-row-2">
+              <label class="form-field">
+                <span>Exit Delay (sec)</span>
+                <input type="number" id="sec-exit-delay" class="text-input" min="0" max="120" value="0" />
+              </label>
+              <label class="form-field">
+                <span>Entry Delay (sec)</span>
+                <input type="number" id="sec-entry-delay" class="text-input" min="0" max="120" value="0" />
+              </label>
+            </div>
+            <label class="form-field">
+              <span>Disarm PIN (optional, leave empty for none)</span>
+              <input type="password" id="sec-pin-input" class="text-input" placeholder="e.g. 1234" maxlength="16" autocomplete="off" />
+            </label>
+            <label class="inline-check">
+              <input type="checkbox" id="sec-sched-enabled" />
+              <span>Enable Daily Auto-Arm Schedule</span>
+            </label>
+            <div class="settings-row-3">
+              <label class="form-field">
+                <span>Arm At</span>
+                <input type="time" id="sec-sched-arm" class="text-input" value="23:00" />
+              </label>
+              <label class="form-field">
+                <span>Disarm At</span>
+                <input type="time" id="sec-sched-disarm" class="text-input" value="07:00" />
+              </label>
+              <label class="form-field">
+                <span>Mode</span>
+                <select id="sec-sched-mode" class="mode-select">
+                  <option value="NIGHT">Night</option>
+                  <option value="AWAY">Away</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn-primary btn-sm" type="submit">Save Security Settings</button>
+              <span class="smart-last" id="sec-save-feedback"></span>
+            </div>
+          </form>
+
+          <form class="settings-box" id="notifier-config-form">
+            <h4>Push Notifications (ntfy / Telegram / Discord)</h4>
+            <label class="inline-check">
+              <input type="checkbox" id="notif-enabled" />
+              <span>Enable instant remote push alerts</span>
+            </label>
+            <label class="form-field">
+              <span>ntfy.sh Topic URL (simplest — no bot needed)</span>
+              <input type="url" id="notif-ntfy" class="text-input" placeholder="https://ntfy.sh/your-secret-topic" />
+            </label>
+            <div class="settings-row-2">
+              <label class="form-field">
+                <span>Telegram Bot Token</span>
+                <input type="text" id="notif-tg-token" class="text-input" placeholder="123456:ABC-DEF..." />
+              </label>
+              <label class="form-field">
+                <span>Telegram Chat ID</span>
+                <input type="text" id="notif-tg-chat" class="text-input" placeholder="e.g. 987654321" />
+              </label>
+            </div>
+            <label class="form-field">
+              <span>Discord Webhook URL</span>
+              <input type="url" id="notif-discord" class="text-input" placeholder="https://discord.com/api/webhooks/..." />
+            </label>
+            <label class="inline-check">
+              <input type="checkbox" id="notif-attach-wav" checked />
+              <span>Attach recorded WAV clip to Telegram / Discord</span>
+            </label>
+            <div class="form-actions">
+              <button class="btn btn-primary btn-sm" type="submit">Save Notifications</button>
+              <button class="btn btn-secondary btn-sm" id="test-notif-btn" type="button">Send Test Alert</button>
+              <span class="smart-last" id="notif-feedback"></span>
+            </div>
+          </form>
+        </div>
+        <p class="phone-connect-note">
+          External sensor webhook (ESP32 / Home Assistant): <code>POST /api/sensors/event</code> with <code>{"sensor": "Front Door Reed", "event": "opened", "trigger_siren": true}</code>
+        </p>
+      </section>
+
+      <!-- Audible Siren Alarm Controls -->
+      <section class="card siren-bar" id="siren-card" aria-label="Siren Alarm Controls">
+        <div class="siren-bar-left">
+          <div class="siren-title-group">
+            <h2>Audible Alarm &amp; Deterrence</h2>
+            <span class="pill pill-live" id="siren-state-pill">READY</span>
+          </div>
+          <div class="siren-actions">
+            <select id="siren-mode-select" class="mode-select" aria-label="Deterrence sound mode">
+              <option value="siren">Sweeping Siren</option>
+              <option value="warning_chime">Warning Chime</option>
+              <option value="escalate">Escalate (Chime → Siren)</option>
+              <option value="custom_wav">Custom WAV Sound</option>
+            </select>
+            <button class="btn btn-secondary btn-sm" id="upload-alarm-btn" type="button" title="Upload a 16-bit WAV voice warning or custom alarm sound">Upload WAV</button>
+            <input type="file" id="upload-alarm-input" accept=".wav,audio/wav" class="hidden" />
+            <button class="btn btn-warn" id="test-siren-btn" type="button">Test Alarm</button>
+            <button class="btn btn-danger" id="stop-siren-btn" type="button">Stop</button>
+          </div>
+        </div>
+
+        <div class="siren-bar-controls">
+          <div class="siren-control">
+            <div class="slider-header">
+              <label for="siren-duration-input">Siren Duration</label>
+              <strong id="siren-duration-readout">5.0 s</strong>
+            </div>
+            <div class="duration-input-row">
+              <input
+                type="range"
+                id="siren-duration-slider"
+                class="threshold-slider siren-slider"
+                min="1"
+                max="30"
+                step="1"
+                value="5"
+                aria-label="Siren duration in seconds"
+              />
+              <input
+                type="number"
+                id="siren-duration-input"
+                class="num-input"
+                min="1"
+                max="60"
+                step="0.5"
+                value="5"
+                aria-label="Siren duration seconds"
+              />
+            </div>
+          </div>
+
+          <div class="siren-control">
+            <div class="slider-header">
+              <label for="siren-volume-slider">Siren Volume</label>
+              <strong id="siren-volume-readout">80%</strong>
+            </div>
+            <input
+              type="range"
+              id="siren-volume-slider"
+              class="threshold-slider siren-slider"
+              min="0"
+              max="100"
+              step="1"
+              value="80"
+              aria-label="Siren volume percentage"
+            />
+          </div>
+        </div>
+      </section>
+
+      <!-- Smart Audio Intelligence Controls -->
+      <section class="card smart-card" id="smart-filter-card" aria-label="Smart Audio Intelligence">
+        <div class="smart-header">
+          <div class="siren-title-group">
+            <h2>Smart Audio Intelligence</h2>
+            <span class="pill pill-live" id="sf-status-pill">AI ACTIVE</span>
+            <span class="pill pill-muted" id="sf-stats-pill" title="Events filtered vs. confirmed alerts">Filtered: 0 • Alerts: 0</span>
+          </div>
+          <div class="smart-header-right">
+            <span class="smart-last" id="sf-last-readout">Offline YAMNet ready</span>
+            <label class="smart-master-toggle" title="Use offline YAMNet AI to distinguish break-ins/voices from street noise">
+              <input type="checkbox" id="sf-enabled-toggle" checked />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              <span class="siren-toggle-label" id="sf-enabled-label">AI Filter On</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="smart-controls-grid">
+          <div class="smart-control">
+            <div class="slider-header">
+              <label class="inline-check">
+                <input type="checkbox" id="sf-hpf-toggle" checked />
+                <span>High-Pass Filter (cut traffic rumble)</span>
+              </label>
+              <strong id="sf-hpf-readout">200 Hz</strong>
+            </div>
+            <input
+              type="range"
+              id="sf-hpf-slider"
+              class="threshold-slider smart-slider"
+              min="80"
+              max="500"
+              step="10"
+              value="200"
+              aria-label="High-pass filter cutoff frequency in Hz"
+            />
+          </div>
+
+          <div class="smart-control">
+            <div class="slider-header">
+              <label class="inline-check">
+                <input type="checkbox" id="sf-adaptive-toggle" checked />
+                <span>Adaptive Noise Floor (min SNR)</span>
+              </label>
+              <strong id="sf-snr-readout">+10.0 dB</strong>
+            </div>
+            <input
+              type="range"
+              id="sf-snr-slider"
+              class="threshold-slider smart-slider"
+              min="3"
+              max="25"
+              step="1"
+              value="10"
+              aria-label="Minimum SNR above ambient floor in dB"
+            />
+          </div>
+
+          <div class="smart-control">
+            <div class="slider-header">
+              <label for="sf-conf-slider">AI Confidence Threshold</label>
+              <strong id="sf-conf-readout">25%</strong>
+            </div>
+            <input
+              type="range"
+              id="sf-conf-slider"
+              class="threshold-slider smart-slider"
+              min="10"
+              max="75"
+              step="5"
+              value="25"
+              aria-label="Minimum AI classification confidence percentage"
+            />
+          </div>
+        </div>
+
+        <div class="smart-categories-row">
+          <span class="smart-row-label">Trigger siren on:</span>
+          <div class="category-chips">
+            <label class="chip-toggle">
+              <input type="checkbox" id="sf-cat-glass" checked />
+              <span>Glass &amp; Smashing</span>
+            </label>
+            <label class="chip-toggle">
+              <input type="checkbox" id="sf-cat-voices" checked />
+              <span>Voices &amp; Shouting</span>
+            </label>
+            <label class="chip-toggle">
+              <input type="checkbox" id="sf-cat-doors" checked />
+              <span>Doors, Knocks &amp; Footsteps</span>
+            </label>
+            <label class="chip-toggle">
+              <input type="checkbox" id="sf-cat-unclassified" checked />
+              <span>Unclassified Indoor</span>
+            </label>
+          </div>
+          <label class="inline-check discard-check" title="When checked, clips identified as street/ambient noise are discarded instead of saved to disk">
+            <input type="checkbox" id="sf-discard-toggle" checked />
+            <span>Skip saving street-noise clips</span>
+          </label>
+        </div>
+
+        <div class="learned-ignores-row hidden" id="sf-learned-row">
+          <span class="smart-row-label">Learned Ignores:</span>
+          <div class="learned-chips" id="sf-learned-list"></div>
+        </div>
+      </section>
+
+      <!-- Monitoring Zones Toolbar & Dynamic Add-Zone Form -->
+      <section class="zones-toolbar" aria-label="Manage Monitoring Zones">
+        <div class="zones-toolbar-left">
+          <h2>Monitoring Zones <span class="count-badge" id="zones-count">2</span></h2>
+          <span class="card-sub">Add inputs from a multi-channel interface, USB mics, or a wireless phone</span>
+        </div>
+        <div class="zones-toolbar-actions">
+          <button class="btn btn-secondary" id="toggle-phone-btn" type="button">Connect Phone Mic</button>
+          <button class="btn btn-primary" id="toggle-add-zone-btn" type="button">+ Add Input / Zone</button>
+        </div>
+      </section>
+
+      <section class="card phone-connect-panel hidden" id="phone-connect-panel" aria-label="Connect Phone Microphone">
+        <div class="phone-connect-head">
+          <div>
+            <h3>Connect a Wireless Phone Mic</h3>
+            <p class="card-sub">
+              Scan the QR code or open this URL on any phone on the same Wi-Fi network (accept the one-time local HTTPS warning), then tap <strong>Start Streaming Mic</strong>.
+            </p>
+          </div>
+          <button class="btn btn-secondary btn-sm" id="close-phone-panel-btn" type="button">Close</button>
+        </div>
+        <div class="phone-connect-body">
+          <img class="phone-qr-img" id="phone-qr-img" alt="QR code for Phone Mic URL" width="136" height="136" />
+          <div class="phone-connect-details">
+            <div class="phone-url-row">
+              <code class="phone-url-code" id="phone-url-display">Loading LAN address…</code>
+              <button class="btn btn-primary btn-sm" id="copy-phone-url-btn" type="button">Copy URL</button>
+              <a class="btn btn-secondary btn-sm" id="open-phone-local-link" href="/phone" target="_blank" rel="noopener">Open Here</a>
+            </div>
+            <p class="phone-connect-note" id="phone-connect-note">
+              Tip: Keep your phone plugged in and use "Dim Screen" on the phone page so it stays awake overnight.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="card add-zone-panel hidden" id="add-zone-panel" aria-label="Add Audio Input Zone">
+        <form class="add-zone-form" id="add-zone-form">
+          <label class="form-field">
+            <span>Zone Name</span>
+            <input type="text" id="new-zone-name" class="text-input" placeholder="e.g. Front Door, Hallway Mic" required maxlength="64" />
+          </label>
+          <label class="form-field form-field-wide">
+            <span>Audio Input Device</span>
+            <div class="device-select-row">
+              <select id="new-zone-device" class="mode-select"></select>
+              <button class="btn btn-secondary btn-sm" id="refresh-devices-btn" type="button" title="Rescan PortAudio input devices">Rescan</button>
+            </div>
+          </label>
+          <label class="form-field">
+            <span>Channel</span>
+            <select id="new-zone-channel" class="mode-select"></select>
+          </label>
+          <label class="form-field">
+            <span>Sensor Mode</span>
+            <select id="new-zone-mode" class="mode-select">
+              <option value="microphone">Room Mic (RMS + AI)</option>
+              <option value="contact">Piezo Contact (Instant Touch)</option>
+              <option value="contact_tamper">Piezo Contact (2-Hit Tamper)</option>
+            </select>
+          </label>
+          <div class="form-actions">
+            <button class="btn btn-primary" id="submit-add-zone-btn" type="submit">Add Zone</button>
+            <button class="btn btn-secondary" id="cancel-add-zone-btn" type="button">Cancel</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Live Zone Cards -->
+      <section class="zones-grid" id="zones-container" aria-label="Audio Monitoring Zones">
+        <!-- Populated dynamically for all configured zones -->
+      </section>
+
+      <!-- Live Alert Feed & Recorded Clips -->
+      <section class="panel-grid">
+        <section class="card clips-card">
+          <div class="card-header">
+            <div>
+              <h2>Recorded Clips <span class="count-badge" id="clips-count">0</span></h2>
+              <p class="card-sub">Saved WAV clips from <code>recordings/</code> — play or download directly</p>
+            </div>
+            <button class="btn btn-secondary" id="refresh-clips-btn" type="button">Refresh</button>
+          </div>
+          <div class="clips-list" id="clips-list">
+            <div class="empty-state">No recordings saved yet. Triggered audio clips will appear here automatically.</div>
+          </div>
+        </section>
+
+        <section class="card alerts-card">
+          <div class="card-header">
+            <div>
+              <h2>Live Alert Log <span class="count-badge" id="alerts-count">0</span></h2>
+              <p class="card-sub">Real-time zone trigger &amp; clip events</p>
+            </div>
+            <button class="btn btn-secondary" id="clear-alerts-btn" type="button">Clear View</button>
+          </div>
+          <div class="alerts-list" id="alerts-list">
+            <div class="empty-state">Waiting for zone alerts…</div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js?v=20261219"></script>
+</body>
+</html>

@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#090d14" />
+  <title>Phone Mic Node • Audio Security Monitor</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261219" />
+  <style>
+    .phone-shell {
+      max-width: 520px;
+      margin: 0 auto;
+      padding: 18px 16px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .phone-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+    .phone-header h1 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 650;
+    }
+    .phone-card {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .big-stream-btn {
+      width: 100%;
+      justify-content: center;
+      padding: 14px 18px;
+      font-size: 1rem;
+      font-weight: 650;
+      border-radius: 10px;
+    }
+    .big-stream-btn.is-streaming {
+      background: rgba(239, 68, 68, 0.25);
+      border-color: rgba(239, 68, 68, 0.7);
+      color: #fecaca;
+    }
+    .phone-readouts {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .phone-footer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+    .dim-overlay {
+      position: fixed;
+      inset: 0;
+      background: #020305;
+      z-index: 999;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      color: #334155;
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      user-select: none;
+      cursor: pointer;
+    }
+    .dim-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #065f46;
+      box-shadow: 0 0 12px rgba(16, 185, 129, 0.35);
+      animation: blink 2.5s ease-in-out infinite;
+    }
+    .dim-overlay.is-alert .dim-dot {
+      background: #991b1b;
+      box-shadow: 0 0 16px rgba(239, 68, 68, 0.6);
+    }
+  </style>
+</head>
+<body>
+  <div class="phone-shell">
+    <header class="phone-header">
+      <div>
+        <h1>Phone Mic Node</h1>
+        <p class="subtitle" id="phone-sub">Wireless Audio Security Sensor</p>
+      </div>
+      <span class="pill pill-muted" id="phone-pill">IDLE</span>
+    </header>
+
+    <div class="banner banner-error hidden" id="https-warning" role="alert">
+      <div>
+        <strong>Microphone requires HTTPS on LAN:</strong>
+        Mobile browsers block mic access over plain HTTP on local IPs. Open this page via the
+        <strong>https://</strong> Phone URL shown on your desktop dashboard.
+      </div>
+    </div>
+
+    <div class="banner banner-error hidden" id="phone-error" role="alert">
+      <span id="phone-error-text"></span>
+    </div>
+
+    <section class="card phone-card">
+      <label class="form-field">
+        <span>Zone Name</span>
+        <input type="text" id="phone-zone-name" class="text-input" value="Phone Mic" maxlength="48" />
+      </label>
+
+      <label class="form-field">
+        <span>Sensor Mode</span>
+        <select id="phone-sensor-mode" class="mode-select">
+          <option value="microphone">Room Mic (RMS + AI Street Filter)</option>
+          <option value="contact">Vibration / Contact (Instant Peak)</option>
+          <option value="contact_tamper">Vibration / Contact (2-Hit Tamper)</option>
+        </select>
+      </label>
+
+      <button class="btn btn-primary big-stream-btn" id="stream-toggle-btn" type="button">
+        Start Streaming Mic
+      </button>
+    </section>
+
+    <section class="card phone-card">
+      <div class="zone-header">
+        <span class="readout-label" style="margin:0;">Live Sensor Telemetry</span>
+        <span class="state-badge state-idle" id="phone-state-badge">
+          <span class="state-dot"></span>
+          <span id="phone-state-text">OFFLINE</span>
+        </span>
+      </div>
+
+      <div class="phone-readouts">
+        <div class="readout-box">
+          <span class="readout-label">RMS Level</span>
+          <span class="readout-value" id="phone-rms">-∞ dB</span>
+        </div>
+        <div class="readout-box">
+          <span class="readout-label">Peak Level</span>
+          <span class="readout-value" id="phone-peak">-∞ dB</span>
+        </div>
+      </div>
+
+      <div class="meter-section">
+        <div class="meter-track">
+          <div class="meter-clip">
+            <div class="meter-fill" id="phone-meter-fill"></div>
+            <div class="meter-grid"></div>
+          </div>
+          <div class="threshold-marker" id="phone-thresh-marker"></div>
+        </div>
+        <div class="meter-scale">
+          <span>-80</span>
+          <span>-60</span>
+          <span>-40</span>
+          <span>-20</span>
+          <span>0 dBFS</span>
+        </div>
+      </div>
+
+      <div class="phone-footer-row">
+        <span id="phone-ai-status">Ready to stream 16 kHz mono</span>
+        <button class="btn btn-secondary btn-sm" id="dim-screen-btn" type="button" disabled>
+          Dim Screen
+        </button>
+      </div>
+    </section>
+  </div>
+
+  <div class="dim-overlay hidden" id="dim-overlay" title="Tap anywhere to wake screen">
+    <span class="dim-dot"></span>
+    <span id="dim-status-text">STREAMING • TAP TO WAKE</span>
+  </div>
+
+  <script src="/static/phone.js?v=20261219"></script>
+</body>
+</html>
