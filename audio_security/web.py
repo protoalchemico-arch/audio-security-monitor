@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from .config import MonitorConfig
 from .console import ConsoleReporter
 from .device import list_input_devices
+from .dsp import float32_to_pcm16, resample_to_16k
 from .engine import AudioSecurityMonitor
 from .recorder import SavedClip
 from .settings import save_settings
@@ -757,6 +758,11 @@ def create_app(
     async def test_siren() -> dict[str, Any]:
         started = monitor.siren.test()
         snapshot = monitor.siren.snapshot()
+        if not started and not snapshot.get("playing"):
+            raise HTTPException(
+                status_code=429,
+                detail="Siren test rate limit exceeded. Wait before testing again.",
+            )
         await hub.broadcast({"type": "siren_updated", "siren": snapshot})
         return {"started": started, "siren": snapshot}
 
@@ -1031,21 +1037,27 @@ def create_app(
                 await ws.close(code=1008)
                 return
 
-            name = str(hello.get("name") or "Phone Mic").strip()[:48] or "Phone Mic"
-            samplerate = int(hello.get("samplerate") or 16000)
-            sensor_mode = str(hello.get("sensor_mode") or "microphone")
-            if sensor_mode not in ("microphone", "contact", "contact_tamper"):
-                sensor_mode = "microphone"
-            threshold_db = float(hello.get("threshold_db") if hello.get("threshold_db") is not None else -35.0)
-            client_host = ws.client.host if ws.client else "Wi-Fi"
+            try:
+                name = str(hello.get("name") or "Phone Mic").strip()[:48] or "Phone Mic"
+                samplerate = int(hello.get("samplerate") or 16000)
+                sensor_mode = str(hello.get("sensor_mode") or "microphone")
+                if sensor_mode not in ("microphone", "contact", "contact_tamper"):
+                    sensor_mode = "microphone"
+                raw_thresh = hello.get("threshold_db")
+                threshold_db = max(-120.0, min(0.0, float(raw_thresh))) if raw_thresh is not None else -35.0
+                client_host = ws.client.host if ws.client else "Wi-Fi"
 
-            zone_snap = monitor.register_remote_zone(
-                name=name,
-                samplerate=samplerate,
-                sensor_mode=sensor_mode,
-                threshold_db=threshold_db,
-                device_label=f"Phone ({client_host})",
-            )
+                zone_snap = monitor.register_remote_zone(
+                    name=name,
+                    samplerate=samplerate,
+                    sensor_mode=sensor_mode,
+                    threshold_db=threshold_db,
+                    device_label=f"Phone ({client_host})",
+                )
+            except (ValueError, TypeError):
+                await ws.close(code=1008)
+                return
+
             registered_slug = zone_snap["slug"]
             zone_names[registered_slug] = zone_snap["name"]
 
@@ -1059,13 +1071,17 @@ def create_app(
 
                 raw_bytes = packet.get("bytes")
                 if raw_bytes is not None:
+                    # Reject oversized binary payloads (>64 KiB = 32768 PCM16 samples)
+                    if len(raw_bytes) > 65536:
+                        await ws.close(code=1009)
+                        break
                     # Decode little-endian 16-bit PCM mono samples into float32 [-1, 1]
                     usable = len(raw_bytes) - (len(raw_bytes) % 2)
                     if usable <= 0:
                         continue
                     pcm = np.frombuffer(raw_bytes[:usable], dtype="<i2")
                     samples = pcm.astype(np.float32) / 32768.0
-                    snap = monitor.feed_remote_audio(registered_slug, samples)
+                    snap = await asyncio.to_thread(monitor.feed_remote_audio, registered_slug, samples)
                     if snap is None:
                         await ws.send_json({"type": "removed"})
                         break
@@ -1107,17 +1123,18 @@ def create_app(
         await ws.accept()
         try:
             sub_id, audio_q = monitor.subscribe_listen(slug)
-        except KeyError:
+        except (KeyError, RuntimeError):
             await ws.close(code=1008)
             return
         try:
             await ws.send_json({"type": "listen_ready", "slug": slug, "samplerate": 16000})
             while True:
                 try:
-                    pcm = await asyncio.to_thread(audio_q.get, True, 0.25)
-                    await ws.send_bytes(pcm)
+                    raw_samples, orig_sr = await asyncio.to_thread(audio_q.get, True, 0.25)
+                    wav16 = await asyncio.to_thread(resample_to_16k, raw_samples, orig_sr)
+                    if wav16.size > 0:
+                        await ws.send_bytes(float32_to_pcm16(wav16))
                 except queue.Empty:
-                    # Keep connection alive and detect closed client
                     if ws.client_state.name != "CONNECTED":
                         break
         except (WebSocketDisconnect, RuntimeError):

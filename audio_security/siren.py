@@ -243,6 +243,9 @@ class SirenController:
         self._last_trigger_mono: float = 0.0
         self._escalation_window_seconds: float = 30.0
         self._last_played_mode: str = self._deterrence_mode
+        self._test_trigger_times: list[float] = []
+        self._max_tests_per_window: int = 3
+        self._test_rate_window_seconds: float = 60.0
 
         self._on_state_change = on_state_change
         self._custom_player_fn = player_fn
@@ -369,7 +372,14 @@ class SirenController:
         return True
 
     def test(self) -> bool:
-        """Immediately trigger a test siren (stops any currently sounding siren first)."""
+        """Immediately trigger a test siren (rate-limited to prevent suppression blinding)."""
+        now_mono = time.monotonic()
+        with self._lock:
+            cutoff = now_mono - self._test_rate_window_seconds
+            self._test_trigger_times = [t for t in self._test_trigger_times if t >= cutoff]
+            if len(self._test_trigger_times) >= self._max_tests_per_window:
+                return False
+            self._test_trigger_times.append(now_mono)
         if self.playing:
             self.stop()
         return self.trigger(reason="test", force=True)

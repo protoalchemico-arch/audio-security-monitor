@@ -56,6 +56,12 @@ class SmartFilterConfig:
 
 
 VALID_SENSOR_MODES: tuple[str, ...] = ("microphone", "contact", "contact_tamper")
+MAX_CHANNEL_INDEX: int = 63
+MAX_PRE_TRIGGER_SECONDS: float = 30.0
+MAX_POST_TRIGGER_SECONDS: float = 120.0
+MAX_CLIP_SECONDS_LIMIT: float = 600.0
+MIN_THRESHOLD_DB: float = -120.0
+MAX_THRESHOLD_DB: float = 0.0
 
 
 @dataclass
@@ -75,18 +81,23 @@ class ZoneConfig:
     max_clip_seconds: float = 60.0
 
     def __post_init__(self) -> None:
-        if self.channel_index < 0:
-            raise ValueError(f"channel_index must be >= 0, got {self.channel_index}")
+        self.name = str(self.name or "Zone").strip()[:64] or "Zone"
+        self.slug = str(self.slug or "zone").strip()[:64] or "zone"
+        if self.channel_index < 0 or self.channel_index > MAX_CHANNEL_INDEX:
+            raise ValueError(
+                f"channel_index must be in [0, {MAX_CHANNEL_INDEX}], got {self.channel_index}"
+            )
+        self.threshold_db = max(MIN_THRESHOLD_DB, min(MAX_THRESHOLD_DB, float(self.threshold_db)))
         if self.sensor_mode not in VALID_SENSOR_MODES:
             raise ValueError(
                 f"sensor_mode must be one of {VALID_SENSOR_MODES}, got {self.sensor_mode!r}"
             )
-        if self.pre_trigger_seconds < 0:
-            raise ValueError("pre_trigger_seconds must be >= 0")
-        if self.post_trigger_seconds <= 0:
-            raise ValueError("post_trigger_seconds must be > 0")
-        if self.max_clip_seconds <= 0:
-            raise ValueError("max_clip_seconds must be > 0")
+        if self.pre_trigger_seconds < 0 or self.pre_trigger_seconds > MAX_PRE_TRIGGER_SECONDS:
+            raise ValueError(f"pre_trigger_seconds must be in [0, {MAX_PRE_TRIGGER_SECONDS}]")
+        if self.post_trigger_seconds <= 0 or self.post_trigger_seconds > MAX_POST_TRIGGER_SECONDS:
+            raise ValueError(f"post_trigger_seconds must be in (0, {MAX_POST_TRIGGER_SECONDS}]")
+        if self.max_clip_seconds <= 0 or self.max_clip_seconds > MAX_CLIP_SECONDS_LIMIT:
+            raise ValueError(f"max_clip_seconds must be in (0, {MAX_CLIP_SECONDS_LIMIT}]")
 
 
 @dataclass

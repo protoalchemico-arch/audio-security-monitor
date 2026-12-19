@@ -139,7 +139,7 @@ class ZoneMonitor:
         self._pre_buffer: deque[np.ndarray] = deque()
         self._pre_frames: int = 0
 
-        self.threshold_db: float = float(config.threshold_db)
+        self.threshold_db: float = max(-120.0, min(0.0, float(config.threshold_db)))
         self.armed: bool = bool(config.armed)
         self.sensor_mode: str = str(config.sensor_mode)
         self.device_index: Optional[int] = None

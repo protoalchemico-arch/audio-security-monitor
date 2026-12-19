@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import logging
 import queue
 import re
+import secrets
 import sys
 import threading
 import time
-import uuid
 from datetime import datetime
 from typing import Any, Callable, Iterator, Optional
 
@@ -17,15 +18,20 @@ import numpy as np
 import sounddevice as sd
 
 from .classifier import SoundClassifier
-from .config import MonitorConfig, ZoneConfig
+from .config import MAX_CHANNEL_INDEX, VALID_SENSOR_MODES, MonitorConfig, ZoneConfig
 from .console import ConsoleReporter
 from .device import DeviceSelection, resolve_input_device
-from .dsp import float32_to_pcm16, resample_to_16k
 from .notifier import AlertNotifier
 from .recorder import ClipWriter, SavedClip
 from .settings import NotifierConfig, SecurityModeConfig, validate_hhmm, validate_pin_format
 from .siren import SirenController
 from .zone import AnalysisRequest, ZoneEvent, ZoneMonitor
+
+MAX_REMOTE_ZONES: int = 16
+MAX_TOTAL_ZONES: int = 64
+MAX_REMOTE_CHUNK_SAMPLES: int = 32768
+MAX_LISTEN_SUBS_PER_ZONE: int = 8
+_logger = logging.getLogger(__name__)
 
 
 @contextlib.contextmanager
@@ -95,9 +101,9 @@ class AudioSecurityMonitor:
         self._entry_reason: str = ""
         self._last_schedule_minute: str = ""
 
-        # Live listen-in audio subscribers: slug -> {sub_id: Queue[bytes]}
+        # Live listen-in audio subscribers: slug -> {sub_id: Queue[tuple[np.ndarray, int]]}
         self._listen_lock = threading.Lock()
-        self._listen_subs: dict[str, dict[str, queue.Queue[bytes]]] = {}
+        self._listen_subs: dict[str, dict[str, queue.Queue[tuple[np.ndarray, int]]]] = {}
 
         self.device: Optional[DeviceSelection] = None
         self.active_devices: list[DeviceSelection] = []
@@ -106,6 +112,8 @@ class AudioSecurityMonitor:
             self._build_zone_monitor(z, samplerate=config.samplerate) for z in config.zones
         ]
         self.input_overflows: int = 0
+        self.dropped_events: int = 0
+        self.dropped_analyses: int = 0
         self.total_frames: int = 0
         self.running: bool = False
         self.last_error: Optional[str] = None
@@ -166,6 +174,8 @@ class AudioSecurityMonitor:
 
     def set_zone_sensor_mode(self, slug: str, mode: str) -> dict[str, Any]:
         """Switch a zone between Room Mic (AI) and Piezo Contact sensor modes live."""
+        if mode not in VALID_SENSOR_MODES:
+            raise ValueError(f"sensor_mode must be one of {VALID_SENSOR_MODES}, got {mode!r}")
         zm = self._find_zone(slug)
         zm.set_sensor_mode(mode)
         return zm.snapshot()
@@ -182,10 +192,18 @@ class AudioSecurityMonitor:
         slug: Optional[str] = None,
     ) -> dict[str, Any]:
         """Add a new monitoring zone (on the primary device or any additional audio device)."""
-        clean_name = name.strip() or f"Zone {len(self.zones) + 1}"
+        clean_ch = int(channel_index)
+        if clean_ch < 0 or clean_ch > MAX_CHANNEL_INDEX:
+            raise ValueError(f"channel_index must be in [0, {MAX_CHANNEL_INDEX}], got {clean_ch}")
+        if sensor_mode not in VALID_SENSOR_MODES:
+            raise ValueError(f"sensor_mode must be one of {VALID_SENSOR_MODES}, got {sensor_mode!r}")
+        clamped_thresh = max(-120.0, min(0.0, float(threshold_db)))
+        clean_name = (str(name or "").strip()[:64]) or f"Zone {len(self.zones) + 1}"
         with self._zones_lock:
+            if len(self.zones) >= MAX_TOTAL_ZONES:
+                raise ValueError(f"Maximum of {MAX_TOTAL_ZONES} monitoring zones reached.")
             existing_slugs = {zm.config.slug for zm in self.zones}
-            base_slug = _slugify(slug or clean_name)
+            base_slug = _slugify((slug or clean_name)[:64])
             unique_slug = base_slug
             suffix = 2
             while unique_slug in existing_slugs:
@@ -198,9 +216,9 @@ class AudioSecurityMonitor:
             zcfg = ZoneConfig(
                 name=clean_name,
                 slug=unique_slug,
-                channel_index=int(channel_index),
+                channel_index=clean_ch,
                 device=device,
-                threshold_db=float(threshold_db),
+                threshold_db=clamped_thresh,
                 armed=bool(armed),
                 sensor_mode=sensor_mode,
                 pre_trigger_seconds=template.pre_trigger_seconds,
@@ -213,7 +231,7 @@ class AudioSecurityMonitor:
         return zm.snapshot()
 
     def remove_zone(self, slug: str) -> dict[str, Any]:
-        """Remove a monitoring zone (must keep at least 1 active zone)."""
+        """Remove a monitoring zone (must keep at least 1 active zone) and clean up listeners."""
         with self._zones_lock:
             if len(self.zones) <= 1:
                 raise ValueError("Cannot remove the last remaining monitoring zone.")
@@ -226,10 +244,12 @@ class AudioSecurityMonitor:
                 raise KeyError(f"Unknown zone '{slug}'")
             removed = self.zones.pop(target_idx)
             self.config.zones = tuple(item.config for item in self.zones)
+            partial = removed.flush()
+            if partial is not None:
+                self._writer.enqueue(partial)
 
-        partial = removed.flush()
-        if partial is not None:
-            self._writer.enqueue(partial)
+        with self._listen_lock:
+            self._listen_subs.pop(slug, None)
         return removed.snapshot()
 
     def register_remote_zone(
@@ -243,11 +263,18 @@ class AudioSecurityMonitor:
         slug: Optional[str] = None,
     ) -> dict[str, Any]:
         """Register a wireless WebSocket microphone zone without restarting PortAudio streams."""
-        clean_name = name.strip() or "Phone Mic"
+        if sensor_mode not in VALID_SENSOR_MODES:
+            raise ValueError(f"sensor_mode must be one of {VALID_SENSOR_MODES}, got {sensor_mode!r}")
+        clean_name = (str(name or "").strip()[:64]) or "Phone Mic"
+        clean_label = (str(device_label or "").strip()[:64]) or "Phone Mic (Wi-Fi)"
+        clamped_thresh = max(-120.0, min(0.0, float(threshold_db)))
         sr = max(8000, min(96000, int(samplerate)))
         with self._zones_lock:
+            remote_count = sum(1 for zm in self.zones if zm.config.source_type == "remote")
+            if remote_count >= MAX_REMOTE_ZONES:
+                raise ValueError(f"Maximum of {MAX_REMOTE_ZONES} concurrent remote phone zones reached.")
             existing_slugs = {zm.config.slug for zm in self.zones}
-            base_slug = _slugify(slug or clean_name)
+            base_slug = _slugify((slug or clean_name)[:64])
             unique_slug = base_slug
             suffix = 2
             while unique_slug in existing_slugs:
@@ -263,7 +290,7 @@ class AudioSecurityMonitor:
                 channel_index=0,
                 device=None,
                 source_type="remote",
-                threshold_db=float(threshold_db),
+                threshold_db=clamped_thresh,
                 armed=True,
                 sensor_mode=sensor_mode,
                 pre_trigger_seconds=template.pre_trigger_seconds,
@@ -271,57 +298,93 @@ class AudioSecurityMonitor:
                 max_clip_seconds=template.max_clip_seconds,
             )
             zm = self._build_zone_monitor(zcfg, samplerate=sr)
-            zm.set_device_info(None, device_label)
+            zm.set_device_info(None, clean_label)
             self.zones.append(zm)
             self.config.zones = tuple(item.config for item in self.zones)
 
-        # Ensure ClipWriter is running even if no local PortAudio stream is open
-        if self._writer._thread is None or not self._writer._thread.is_alive():
-            self._writer.start()
+        self._writer.ensure_running()
         return zm.snapshot()
 
     def unregister_remote_zone(self, slug: str) -> Optional[dict[str, Any]]:
-        """Remove a disconnected remote zone and flush any in-progress recording."""
+        """Remove a disconnected remote zone, flush any active clip, and clean up listeners."""
         removed: Optional[ZoneMonitor] = None
         with self._zones_lock:
             for idx, zm in enumerate(self.zones):
                 if zm.config.slug == slug and zm.config.source_type == "remote":
                     removed = self.zones.pop(idx)
                     self.config.zones = tuple(item.config for item in self.zones)
+                    partial = removed.flush()
+                    if partial is not None:
+                        self._writer.enqueue(partial)
                     break
         if removed is None:
             return None
-        partial = removed.flush()
-        if partial is not None:
-            self._writer.enqueue(partial)
+        with self._listen_lock:
+            self._listen_subs.pop(slug, None)
         return removed.snapshot()
 
+    def _enqueue_event(self, event: ZoneEvent) -> None:
+        try:
+            self._event_queue.put_nowait(event)
+        except queue.Full:
+            self.dropped_events += 1
+            _logger.warning(
+                "Event queue full (dropped_events=%d); dropped %s for %s",
+                self.dropped_events,
+                event.kind,
+                event.zone_slug,
+            )
+
+    def _enqueue_analysis(self, zm: ZoneMonitor, req: AnalysisRequest) -> None:
+        try:
+            self._analysis_queue.put_nowait(req)
+        except queue.Full:
+            self.dropped_analyses += 1
+            _logger.warning(
+                "Analysis queue full (dropped_analyses=%d); fail-safe promoting %s to ALERT",
+                self.dropped_analyses,
+                req.zone_slug,
+            )
+            # Fail-safe: never leave zone stuck in ANALYZING or swallow an intrusion
+            fallback = zm.confirm_threat(
+                req.token,
+                label="Analysis queue overflow (fail-safe)",
+                category="unclassified",
+                confidence=0.0,
+            )
+            if fallback is not None:
+                self._enqueue_event(fallback)
+
     def feed_remote_audio(self, slug: str, samples: np.ndarray) -> Optional[dict[str, Any]]:
-        """Ingest a 1D float32 mono audio chunk streamed from a remote phone WebSocket."""
+        """Validate and ingest a 1D float32 mono audio chunk streamed from a remote phone."""
         try:
             zm = self._find_zone(slug)
         except KeyError:
             return None
 
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.ndim != 1 or arr.size == 0:
+            return zm.snapshot()
+        if arr.size > MAX_REMOTE_CHUNK_SAMPLES:
+            arr = arr[:MAX_REMOTE_CHUNK_SAMPLES]
+        if not np.isfinite(arr).all():
+            _logger.warning("Rejected non-finite remote audio chunk for %s", slug)
+            return zm.snapshot()
+        arr = np.clip(arr, -1.0, 1.0)
+
         suppressed = self.siren.is_trigger_suppressed()
         use_ai = self.classifier.ai_ready
-        self._fanout_listen(zm.config.slug, samples, zm.samplerate)
+        self._fanout_listen(zm.config.slug, arr, zm.samplerate)
         events, completed_clip = zm.process_block(
-            samples,
+            arr,
             suppress_triggers=suppressed,
             require_classification=use_ai,
         )
         for event in events:
-            try:
-                self._event_queue.put_nowait(event)
-            except queue.Full:
-                pass
+            self._enqueue_event(event)
         req = zm.pop_pending_analysis()
         if req is not None:
-            try:
-                self._analysis_queue.put_nowait(req)
-            except queue.Full:
-                pass
+            self._enqueue_analysis(zm, req)
         if completed_clip is not None:
             self._writer.enqueue(completed_clip)
 
@@ -353,13 +416,16 @@ class AudioSecurityMonitor:
                 pass
         return snapshot
 
-    def subscribe_listen(self, slug: str) -> tuple[str, queue.Queue[bytes]]:
-        """Subscribe to live 16 kHz mono PCM16 audio frames for a zone."""
+    def subscribe_listen(self, slug: str) -> tuple[str, queue.Queue[tuple[np.ndarray, int]]]:
+        """Subscribe to live mono float32 audio chunks for a zone (resampled off-callback)."""
         self._find_zone(slug)
-        sub_id = uuid.uuid4().hex[:10]
-        q: queue.Queue[bytes] = queue.Queue(maxsize=24)
+        sub_id = secrets.token_urlsafe(16)
+        q: queue.Queue[tuple[np.ndarray, int]] = queue.Queue(maxsize=24)
         with self._listen_lock:
-            self._listen_subs.setdefault(slug, {})[sub_id] = q
+            bucket = self._listen_subs.setdefault(slug, {})
+            if len(bucket) >= MAX_LISTEN_SUBS_PER_ZONE:
+                raise RuntimeError(f"Maximum of {MAX_LISTEN_SUBS_PER_ZONE} listen subscribers reached for {slug}.")
+            bucket[sub_id] = q
         return sub_id, q
 
     def unsubscribe_listen(self, slug: str, sub_id: str) -> None:
@@ -371,22 +437,22 @@ class AudioSecurityMonitor:
                     self._listen_subs.pop(slug, None)
 
     def _fanout_listen(self, slug: str, samples: np.ndarray, samplerate: int) -> None:
+        """Enqueue raw float32 chunk for listen-in subscribers (resampling happens off-callback)."""
         with self._listen_lock:
             bucket = self._listen_subs.get(slug)
             if not bucket:
                 return
             queues = list(bucket.values())
-        wav16 = resample_to_16k(samples, samplerate)
-        if wav16.size == 0:
+        if samples.size == 0:
             return
-        pcm = float32_to_pcm16(wav16)
+        chunk = (np.asarray(samples, dtype=np.float32).copy(), int(samplerate))
         for q in queues:
             try:
-                q.put_nowait(pcm)
+                q.put_nowait(chunk)
             except queue.Full:
                 try:
                     q.get_nowait()
-                    q.put_nowait(pcm)
+                    q.put_nowait(chunk)
                 except queue.Empty:
                     pass
 
@@ -581,6 +647,9 @@ class AudioSecurityMonitor:
             "samplerate": self.config.samplerate,
             "blocksize": self.config.blocksize,
             "overflows": self.input_overflows,
+            "dropped_events": self.dropped_events,
+            "dropped_analyses": self.dropped_analyses,
+            "dropped_clips": self._writer.dropped_clips,
             "last_error": self.last_error,
             "recordings_dir": str(self.config.recordings_dir.resolve()),
             "zones": self.get_zones_snapshot(),
@@ -663,16 +732,10 @@ class AudioSecurityMonitor:
                 require_classification=use_ai,
             )
             for event in events:
-                try:
-                    self._event_queue.put_nowait(event)
-                except queue.Full:
-                    pass
+                self._enqueue_event(event)
             req = zm.pop_pending_analysis()
             if req is not None:
-                try:
-                    self._analysis_queue.put_nowait(req)
-                except queue.Full:
-                    pass
+                self._enqueue_analysis(zm, req)
             if completed_clip is not None:
                 self._writer.enqueue(completed_clip)
 

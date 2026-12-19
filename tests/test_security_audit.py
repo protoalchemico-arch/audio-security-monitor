@@ -236,3 +236,104 @@ def test_notifier_url_ssrf_allowlist_and_wav_confirmation(tmp_path: Path):
         assert body["has_discord"] is True
         assert body["has_telegram"] is True
         assert body["attach_wav"] is True
+
+
+def test_high_zone_bounds_and_remote_audio_validation(tmp_path: Path):
+    import numpy as np
+    from audio_security.config import ZoneConfig
+    from audio_security.engine import MAX_REMOTE_ZONES
+
+    # ZoneConfig bounds
+    with pytest.raises(ValueError):
+        ZoneConfig(name="Bad", slug="bad", channel_index=999)
+    with pytest.raises(ValueError):
+        ZoneConfig(name="Bad", slug="bad", channel_index=0, pre_trigger_seconds=120.0)
+    z_clamped = ZoneConfig(name="Clamp", slug="clamp", channel_index=0, threshold_db=500.0)
+    assert z_clamped.threshold_db == 0.0
+    z_low = ZoneConfig(name="ClampLow", slug="clow", channel_index=0, threshold_db=-500.0)
+    assert z_low.threshold_db == -120.0
+
+    cfg = MonitorConfig(recordings_dir=tmp_path, show_meter=False)
+    monitor = AudioSecurityMonitor(config=cfg)
+
+    # Live sensor_mode allowlist enforced at engine boundary
+    with pytest.raises(ValueError):
+        monitor.set_zone_sensor_mode("zone1", "invalid_mode")
+
+    # Remote threshold clamped and non-finite chunks rejected without poisoning ambient floor
+    snap = monitor.register_remote_zone(name="Phone", samplerate=16000, threshold_db=1e9)
+    assert snap["threshold_db"] == 0.0
+    slug = snap["slug"]
+
+    bad_audio = np.array([0.1, float("nan"), float("inf"), 0.2], dtype=np.float32)
+    monitor.feed_remote_audio(slug, bad_audio)
+    zm = monitor._find_zone(slug)
+    assert zm.ambient_db is None or np.isfinite(zm.ambient_db)
+    monitor.unregister_remote_zone(slug)
+
+    # Cap on concurrent remote zones
+    slugs = []
+    for i in range(MAX_REMOTE_ZONES):
+        s = monitor.register_remote_zone(name=f"P{i}", samplerate=16000)
+        slugs.append(s["slug"])
+    with pytest.raises(ValueError, match="Maximum"):
+        monitor.register_remote_zone(name="OverflowPhone", samplerate=16000)
+    for s in slugs:
+        monitor.unregister_remote_zone(s)
+
+
+def test_high_analysis_queue_overflow_failsafe_and_listen_cleanup(tmp_path: Path):
+    import numpy as np
+    from audio_security.zone import AnalysisRequest, ZoneState
+    from datetime import datetime
+
+    cfg = MonitorConfig(recordings_dir=tmp_path, show_meter=False)
+    monitor = AudioSecurityMonitor(config=cfg)
+
+    # 128-bit listen-in token and leak cleanup on remove_zone
+    z3 = monitor.add_zone(name="Extra", channel_index=2)
+    sub_id, _q = monitor.subscribe_listen(z3["slug"])
+    assert len(sub_id) >= 20
+    assert z3["slug"] in monitor._listen_subs
+    monitor.remove_zone(z3["slug"])
+    assert z3["slug"] not in monitor._listen_subs
+
+    # Fill _analysis_queue completely, then verify overflow fail-safe promotes zone to RECORDING + ALERT
+    dummy_req = AnalysisRequest(
+        token=0,
+        zone_slug="zone1",
+        zone_name="Zone 1",
+        channel_index=0,
+        samplerate=16000,
+        timestamp=datetime.now(),
+        rms_db=-10.0,
+        peak_db=-6.0,
+        threshold_db=-35.0,
+        samples=np.zeros(16, dtype=np.float32),
+    )
+    while not monitor._analysis_queue.full():
+        monitor._analysis_queue.put_nowait(dummy_req)
+
+    zm = monitor._find_zone("zone1")
+    zm.configure_dsp(highpass_enabled=False, adaptive_floor_enabled=False, analysis_window_seconds=0.02)
+    loud = np.full(2048, 0.5, dtype=np.float32)
+    zm.process_block(loud, require_classification=True)
+    req = zm.pop_pending_analysis()
+    assert req is not None
+    monitor._enqueue_analysis(zm, req)
+
+    assert monitor.dropped_analyses >= 1
+    assert zm.state is ZoneState.RECORDING
+    assert monitor._event_queue.qsize() >= 1
+
+
+def test_high_siren_test_rate_limit(tmp_path: Path):
+    app = _make_secured_app(tmp_path)
+    with TestClient(app, headers={"Authorization": f"Bearer {app.state.api_token}"}) as client:
+        for _ in range(3):
+            r = client.post("/api/siren/test")
+            assert r.status_code == 200
+            client.post("/api/siren/stop")
+        # 4th forced test within the 60s window must be rate-limited
+        r4 = client.post("/api/siren/test")
+        assert r4.status_code == 429

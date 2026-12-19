@@ -35,14 +35,22 @@ class ClipWriter:
         self._on_saved = on_saved
         self._on_error = on_error
         self._queue: queue.Queue[Optional[ClipData]] = queue.Queue(maxsize=max_queue_size)
+        self._state_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self.saved_clips: list[SavedClip] = []
         self.dropped_clips: int = 0
 
     def start(self) -> None:
-        self.recordings_dir.mkdir(parents=True, exist_ok=True)
-        self._thread = threading.Thread(target=self._run, name="clip-writer", daemon=True)
-        self._thread.start()
+        self.ensure_running()
+
+    def ensure_running(self) -> None:
+        """Idempotently start the background WAV writer thread under a lock."""
+        with self._state_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self.recordings_dir.mkdir(parents=True, exist_ok=True)
+            self._thread = threading.Thread(target=self._run, name="clip-writer", daemon=True)
+            self._thread.start()
 
     def enqueue(self, clip: ClipData) -> bool:
         """Non-blocking enqueue safe to call from the real-time audio callback."""
