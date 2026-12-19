@@ -189,7 +189,8 @@ class SecurityModeRequest(BaseModel):
 class SecurityConfigUpdate(BaseModel):
     exit_delay_seconds: Optional[int] = Field(default=None, ge=0, le=120)
     entry_delay_seconds: Optional[int] = Field(default=None, ge=0, le=120)
-    pin_code: Optional[str] = Field(default=None, max_length=16)
+    pin_code: Optional[str] = Field(default=None, max_length=64)
+    current_pin: Optional[str] = Field(default=None, max_length=64)
     schedule_enabled: Optional[bool] = None
     schedule_arm_time: Optional[str] = None
     schedule_disarm_time: Optional[str] = None
@@ -471,7 +472,7 @@ def create_app(
                 zones=zones_payload,
                 siren=monitor.siren.snapshot(),
                 smart_filter=monitor.classifier.snapshot(),
-                security=monitor.security.to_dict(include_pin=True),
+                security=monitor.security.to_storage_dict(),
                 notifier=monitor.notifier.get_config().to_storage_dict(),
             )
         except Exception:
@@ -807,7 +808,12 @@ def create_app(
 
     @app.post("/api/security/config")
     async def update_security_config(body: SecurityConfigUpdate) -> dict[str, Any]:
-        sec = monitor.update_security_config(**body.model_dump(exclude_none=True))
+        try:
+            sec = monitor.update_security_config(**body.model_dump(exclude_none=True))
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         persist_all()
         status = monitor.get_status()
         await hub.broadcast({"type": "status", **status})

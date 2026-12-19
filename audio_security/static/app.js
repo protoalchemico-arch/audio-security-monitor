@@ -45,6 +45,7 @@
   const securityConfigForm = document.getElementById("security-config-form");
   const secExitDelay = document.getElementById("sec-exit-delay");
   const secEntryDelay = document.getElementById("sec-entry-delay");
+  const secCurrentPinInput = document.getElementById("sec-current-pin-input");
   const secPinInput = document.getElementById("sec-pin-input");
   const secSchedEnabled = document.getElementById("sec-sched-enabled");
   const secSchedArm = document.getElementById("sec-sched-arm");
@@ -1348,7 +1349,8 @@
         body: JSON.stringify({ mode: targetMode, pin }),
       });
       if (resp.status === 403) {
-        alert("Incorrect security PIN.");
+        const err = await resp.json().catch(() => ({}));
+        alert(err.detail || "PIN required or incorrect.");
       } else if (resp.ok) {
         const data = await resp.json();
         if (data.status) {
@@ -1380,6 +1382,9 @@
     };
     if (secPinInput.value.trim() !== "") {
       payload.pin_code = secPinInput.value.trim();
+      if (secCurrentPinInput && secCurrentPinInput.value.trim() !== "") {
+        payload.current_pin = secCurrentPinInput.value.trim();
+      }
     }
     const resp = await fetch("/api/security/config", {
       method: "POST",
@@ -1388,8 +1393,13 @@
     });
     if (resp.ok) {
       renderSecurity(await resp.json());
+      secPinInput.value = "";
+      if (secCurrentPinInput) secCurrentPinInput.value = "";
       secSaveFeedback.textContent = "Saved!";
       setTimeout(() => { secSaveFeedback.textContent = ""; }, 2000);
+    } else {
+      const err = await resp.json().catch(() => ({}));
+      secSaveFeedback.textContent = err.detail || "Save failed";
     }
   });
 

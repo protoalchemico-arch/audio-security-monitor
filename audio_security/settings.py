@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import logging
+import os
+import re
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -11,6 +17,56 @@ from .config import VALID_SENSOR_MODES, MonitorConfig, SmartFilterConfig, ZoneCo
 from .siren import SirenConfig
 
 DEFAULT_SETTINGS_PATH = Path("settings.json")
+PIN_MIN_LENGTH = 4
+PIN_MAX_LENGTH = 32
+_PBKDF2_ITERATIONS = 200_000
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_logger = logging.getLogger(__name__)
+
+
+def validate_hhmm(value: str, field_name: str = "time") -> str:
+    cleaned = str(value).strip()
+    if not _HHMM_RE.match(cleaned):
+        raise ValueError(f"{field_name} must be in HH:MM 24-hour format (00:00-23:59), got {value!r}")
+    return cleaned
+
+
+def validate_pin_format(pin: str) -> str:
+    if not isinstance(pin, str):
+        raise ValueError("PIN must be a string.")
+    cleaned = pin.strip()
+    if len(cleaned) < PIN_MIN_LENGTH:
+        raise ValueError(f"PIN must be at least {PIN_MIN_LENGTH} characters long and cannot be empty.")
+    if len(cleaned) > PIN_MAX_LENGTH:
+        raise ValueError(f"PIN must be at most {PIN_MAX_LENGTH} characters long.")
+    return cleaned
+
+
+def is_hashed_pin(value: str) -> bool:
+    return isinstance(value, str) and value.startswith("pbkdf2_sha256$")
+
+
+def hash_pin(raw_pin: str) -> str:
+    validated = validate_pin_format(raw_pin)
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", validated.encode("utf-8"), salt, _PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_pin(candidate: str, stored_hash: str) -> bool:
+    if not candidate or not stored_hash:
+        return False
+    if not is_hashed_pin(stored_hash):
+        return False
+    try:
+        _alg, iter_str, salt_hex, digest_hex = stored_hash.split("$", 3)
+        iterations = int(iter_str)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except Exception:
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", candidate.strip().encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(actual, expected)
 
 
 @dataclass
@@ -21,6 +77,7 @@ class SecurityModeConfig:
     exit_delay_seconds: int = 0
     entry_delay_seconds: int = 0
     pin_code: str = ""
+    pin_hash: str = ""
     schedule_enabled: bool = False
     schedule_arm_time: str = "23:00"
     schedule_disarm_time: str = "07:00"
@@ -31,24 +88,45 @@ class SecurityModeConfig:
             self.mode = "AWAY"
         self.exit_delay_seconds = max(0, min(120, int(self.exit_delay_seconds)))
         self.entry_delay_seconds = max(0, min(120, int(self.entry_delay_seconds)))
-        self.pin_code = str(self.pin_code or "").strip()[:16]
+        # Migrate plaintext pin_code into salted PBKDF2 pin_hash and clear plaintext
+        raw = str(self.pin_code or "").strip()
+        if raw and not self.pin_hash:
+            self.pin_hash = raw if is_hashed_pin(raw) else hash_pin(raw)
+        self.pin_code = ""
+        if self.pin_hash and not is_hashed_pin(self.pin_hash):
+            self.pin_hash = hash_pin(self.pin_hash)
+        self.schedule_arm_time = validate_hhmm(self.schedule_arm_time, "schedule_arm_time")
+        self.schedule_disarm_time = validate_hhmm(self.schedule_disarm_time, "schedule_disarm_time")
         if self.schedule_mode not in ("AWAY", "NIGHT"):
             self.schedule_mode = "NIGHT"
+
+    def has_pin(self) -> bool:
+        return bool(self.pin_hash)
+
+    def check_pin(self, candidate: str) -> bool:
+        return verify_pin(candidate, self.pin_hash)
+
+    def set_pin(self, new_pin: str) -> None:
+        self.pin_hash = hash_pin(new_pin)
+        self.pin_code = ""
 
     def to_dict(self, *, include_pin: bool = False) -> dict[str, Any]:
         data: dict[str, Any] = {
             "mode": self.mode,
             "exit_delay_seconds": self.exit_delay_seconds,
             "entry_delay_seconds": self.entry_delay_seconds,
-            "pin_enabled": bool(self.pin_code),
+            "pin_enabled": self.has_pin(),
             "schedule_enabled": bool(self.schedule_enabled),
             "schedule_arm_time": self.schedule_arm_time,
             "schedule_disarm_time": self.schedule_disarm_time,
             "schedule_mode": self.schedule_mode,
         }
         if include_pin:
-            data["pin_code"] = self.pin_code
+            data["pin_hash"] = self.pin_hash
         return data
+
+    def to_storage_dict(self) -> dict[str, Any]:
+        return self.to_dict(include_pin=True)
 
 
 @dataclass
@@ -152,19 +230,30 @@ def save_settings(
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     tmp.replace(path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def load_settings(path: Path) -> Optional[dict[str, Any]]:
-    """Load persisted settings JSON if present and valid."""
+    """Load persisted settings JSON if present. Raises ValueError on corrupted JSON."""
     path = Path(path)
     if not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    except Exception as exc:
+        _logger.error("Corrupted settings file %s: %s", path, exc)
+        raise ValueError(f"Failed to parse settings file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Settings file {path} must contain a JSON object.")
+    return data
 
 
 def apply_saved_settings(
@@ -222,6 +311,7 @@ def apply_saved_settings(
             exit_delay_seconds=int(raw_sec.get("exit_delay_seconds", 0)),
             entry_delay_seconds=int(raw_sec.get("entry_delay_seconds", 0)),
             pin_code=str(raw_sec.get("pin_code", "")),
+            pin_hash=str(raw_sec.get("pin_hash", "")),
             schedule_enabled=bool(raw_sec.get("schedule_enabled", False)),
             schedule_arm_time=str(raw_sec.get("schedule_arm_time", "23:00")),
             schedule_disarm_time=str(raw_sec.get("schedule_disarm_time", "07:00")),

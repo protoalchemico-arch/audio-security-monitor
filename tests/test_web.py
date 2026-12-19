@@ -377,6 +377,7 @@ def test_security_presets_pin_deterrence_qr_peaks_listen_and_webhook(tmp_path: P
     assert saved is not None
     fresh_cfg = MonitorConfig()
     sec_loaded, not_loaded = apply_saved_settings(fresh_cfg, saved)
-    assert sec_loaded.pin_code == "4321"
+    assert sec_loaded.pin_code == ""
+    assert sec_loaded.check_pin("4321") is True
     assert sec_loaded.entry_delay_seconds == 5
     assert not_loaded.ntfy_url == "https://ntfy.sh/test-topic"

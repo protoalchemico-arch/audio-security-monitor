@@ -89,10 +89,16 @@
                 <input type="number" id="sec-entry-delay" class="text-input" min="0" max="120" value="0" />
               </label>
             </div>
-            <label class="form-field">
-              <span>Disarm PIN (optional, leave empty for none)</span>
-              <input type="password" id="sec-pin-input" class="text-input" placeholder="e.g. 1234" maxlength="16" autocomplete="off" />
-            </label>
+            <div class="settings-row-2">
+              <label class="form-field">
+                <span>Current PIN (to change)</span>
+                <input type="password" id="sec-current-pin-input" class="text-input" placeholder="Existing PIN" maxlength="32" autocomplete="current-password" />
+              </label>
+              <label class="form-field">
+                <span>New Security PIN (4–32 chars)</span>
+                <input type="password" id="sec-pin-input" class="text-input" placeholder="e.g. 1234" maxlength="32" autocomplete="new-password" />
+              </label>
+            </div>
             <label class="inline-check">
               <input type="checkbox" id="sec-sched-enabled" />
               <span>Enable Daily Auto-Arm Schedule</span>

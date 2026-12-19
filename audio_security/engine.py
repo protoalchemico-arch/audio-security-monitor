@@ -23,7 +23,7 @@ from .device import DeviceSelection, resolve_input_device
 from .dsp import float32_to_pcm16, resample_to_16k
 from .notifier import AlertNotifier
 from .recorder import ClipWriter, SavedClip
-from .settings import NotifierConfig, SecurityModeConfig
+from .settings import NotifierConfig, SecurityModeConfig, validate_hhmm, validate_pin_format
 from .siren import SirenController
 from .zone import AnalysisRequest, ZoneEvent, ZoneMonitor
 
@@ -427,14 +427,19 @@ class AudioSecurityMonitor:
                     self._writer.enqueue(partial)
 
     def set_security_mode(self, mode: str, *, pin: str = "") -> dict[str, Any]:
-        """Switch security preset (AWAY, NIGHT, DISARMED) with optional PIN and exit delay."""
+        """Switch security preset (AWAY, NIGHT, DISARMED) atomically with mandatory PIN to disarm."""
         target = mode.upper()
         if target not in ("AWAY", "NIGHT", "DISARMED"):
             raise ValueError(f"Unsupported security mode: {mode!r}")
 
         with self._sec_lock:
-            if target == "DISARMED" and self.security.pin_code and pin != self.security.pin_code:
-                raise PermissionError("Invalid security PIN.")
+            if target == "DISARMED":
+                if not self.security.has_pin():
+                    raise PermissionError(
+                        "Cannot disarm: no security PIN is configured. Set a PIN first."
+                    )
+                if not self.security.check_pin(pin):
+                    raise PermissionError("Invalid security PIN.")
 
             self._entry_deadline = 0.0
             self._entry_reason = ""
@@ -443,20 +448,14 @@ class AudioSecurityMonitor:
 
             if target == "DISARMED":
                 self.security.mode = "DISARMED"
-                do_immediate = True
+                self.siren.stop()
+                self._apply_preset_arms("DISARMED")
             elif self.security.exit_delay_seconds > 0 and self.security.mode == "DISARMED":
                 self._exit_deadline = time.monotonic() + float(self.security.exit_delay_seconds)
                 self._exit_target_mode = target
-                do_immediate = False
             else:
                 self.security.mode = target
-                do_immediate = True
-
-        if target == "DISARMED":
-            self.siren.stop()
-            self._apply_preset_arms("DISARMED")
-        elif do_immediate:
-            self._apply_preset_arms(target)
+                self._apply_preset_arms(target)
         return self.get_security_snapshot()
 
     def update_security_config(
@@ -465,24 +464,42 @@ class AudioSecurityMonitor:
         exit_delay_seconds: Optional[int] = None,
         entry_delay_seconds: Optional[int] = None,
         pin_code: Optional[str] = None,
+        current_pin: Optional[str] = None,
         schedule_enabled: Optional[bool] = None,
         schedule_arm_time: Optional[str] = None,
         schedule_disarm_time: Optional[str] = None,
         schedule_mode: Optional[str] = None,
     ) -> dict[str, Any]:
+        # Validate schedule times before acquiring lock
+        clean_arm_time = (
+            validate_hhmm(schedule_arm_time, "schedule_arm_time")
+            if schedule_arm_time is not None
+            else None
+        )
+        clean_disarm_time = (
+            validate_hhmm(schedule_disarm_time, "schedule_disarm_time")
+            if schedule_disarm_time is not None
+            else None
+        )
+
         with self._sec_lock:
+            if pin_code is not None:
+                if self.security.has_pin():
+                    if not current_pin or not self.security.check_pin(current_pin):
+                        raise PermissionError("Current PIN is required to change the security PIN.")
+                validated_pin = validate_pin_format(pin_code)
+                self.security.set_pin(validated_pin)
+
             if exit_delay_seconds is not None:
                 self.security.exit_delay_seconds = max(0, min(120, int(exit_delay_seconds)))
             if entry_delay_seconds is not None:
                 self.security.entry_delay_seconds = max(0, min(120, int(entry_delay_seconds)))
-            if pin_code is not None:
-                self.security.pin_code = str(pin_code).strip()[:16]
             if schedule_enabled is not None:
                 self.security.schedule_enabled = bool(schedule_enabled)
-            if schedule_arm_time is not None:
-                self.security.schedule_arm_time = str(schedule_arm_time).strip()[:5]
-            if schedule_disarm_time is not None:
-                self.security.schedule_disarm_time = str(schedule_disarm_time).strip()[:5]
+            if clean_arm_time is not None:
+                self.security.schedule_arm_time = clean_arm_time
+            if clean_disarm_time is not None:
+                self.security.schedule_disarm_time = clean_disarm_time
             if schedule_mode is not None and schedule_mode in ("AWAY", "NIGHT"):
                 self.security.schedule_mode = schedule_mode
         return self.get_security_snapshot()
